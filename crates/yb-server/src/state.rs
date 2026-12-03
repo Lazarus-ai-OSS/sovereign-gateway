@@ -7,7 +7,9 @@
 //! owned field is an [`Arc`] or a small value — so axum can hand a fresh copy to
 //! each request without contention.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use yb_core::config::{AuthConfig, DeploymentMode};
 use yb_core::crypto::{Encryptor, PasswordHasher};
@@ -57,9 +59,36 @@ pub struct AppState {
     pub logging: Arc<dyn LogControl>,
     /// Held while a runtime setting is kept and applied, so the two agree.
     pub settings: Arc<tokio::sync::Mutex<()>>,
+    /// Per-API-key throttle for asynchronous `last_used_at` updates on the
+    /// inference hot path so concurrent requests don't serialize on the same
+    /// `api_keys` row lock.
+    pub last_used_marked: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
+/// Minimum interval between `mark_api_key_used` writes for the same key.
+const LAST_USED_THROTTLE: Duration = Duration::from_secs(30);
+
 impl AppState {
+    /// Returns `true` if `key_id` has not had its `last_used_at` timestamp
+    /// refreshed within the throttle window, recording the current instant so
+    /// concurrent callers skip redundant database writes.
+    pub fn should_mark_key_used(&self, key_id: &str) -> bool {
+        let now = Instant::now();
+        let Ok(mut map) = self.last_used_marked.lock() else {
+            return false;
+        };
+        if let Some(prev) = map.get(key_id) {
+            if now.duration_since(*prev) < LAST_USED_THROTTLE {
+                return false;
+            }
+        }
+        if map.len() > 10_000 {
+            map.retain(|_, ts| now.duration_since(*ts) < LAST_USED_THROTTLE);
+        }
+        map.insert(key_id.to_string(), now);
+        true
+    }
+
     /// Rebuild the in-memory routing table from the current database
     /// deployments. Call after any `/admin/v1/models` mutation.
     pub async fn reload_models(&self) -> yb_core::Result<()> {

@@ -725,7 +725,7 @@ fn vllm_replay_tool_stream_decodes_and_reencodes() {
     let args: String = events
         .iter()
         .filter_map(|e| match e {
-            StreamEvent::ToolUseDelta { partial_json } => Some(partial_json.as_str()),
+            StreamEvent::ToolUseDelta { partial_json, .. } => Some(partial_json.as_str()),
             _ => None,
         })
         .collect();

@@ -31,8 +31,14 @@ pub struct PostgresStore {
 impl PostgresStore {
     /// Connect to Postgres using a standard `postgres://…` DSN.
     pub async fn connect(dsn: &str) -> Result<Self> {
+        let max_conns: u32 = std::env::var("YB_PG_MAX_CONNECTIONS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .map(|n: u32| n.clamp(1, 500))
+            .unwrap_or(50);
         let pool = PgPoolOptions::new()
-            .max_connections(10)
+            .max_connections(max_conns)
+            .acquire_timeout(std::time::Duration::from_secs(10))
             .connect(dsn)
             .await
             .map_err(storage_err)?;
@@ -1265,9 +1271,10 @@ impl Store for PostgresStore {
         }
         // `api_key = NULL` means "leave it alone": the admin API never reads a
         // key back out, so an edit round-trip must not blank one by omission.
+        // An explicit empty string `""` clears the stored credential to NULL.
         sqlx::query(
             "UPDATE providers SET name = $1, api_base = $2, \
-             api_key = COALESCE($3, api_key), extra = $4, updated_at = $5 WHERE id = $6",
+             api_key = NULLIF(COALESCE($3, api_key), ''), extra = $4, updated_at = $5 WHERE id = $6",
         )
         .bind(name)
         .bind(api_base)

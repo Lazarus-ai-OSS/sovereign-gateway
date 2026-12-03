@@ -1081,7 +1081,7 @@ async fn update_provider(
             &id,
             &name,
             body.api_base.as_deref(),
-            body.api_key.as_deref().filter(|k| !k.is_empty()),
+            body.api_key.as_deref(),
             &body.extra,
         )
         .await

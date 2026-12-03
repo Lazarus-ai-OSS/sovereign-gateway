@@ -124,6 +124,7 @@ async fn setup() -> (AppState, String) {
         request_log: Arc::new(NullLogger),
         logging: Arc::new(yb_core::FixedLogging),
         settings: Default::default(),
+        last_used_marked: Default::default(),
     };
 
     (state, issued.token)
@@ -575,6 +576,7 @@ async fn setup_auth_ts(
         request_log: Arc::new(NullLogger),
         logging: Arc::new(yb_core::FixedLogging),
         settings: Default::default(),
+        last_used_marked: Default::default(),
     }
 }
 
@@ -1660,6 +1662,19 @@ async fn deployments_read_their_providers_endpoint() {
     assert_eq!(status, StatusCode::OK);
     let deps = store.list_deployments().await.unwrap();
     assert_eq!(deps[0].api_key.as_deref(), Some("sk-shared"));
+
+    // An explicit empty string clears the stored key back to None.
+    let (status, cleared) = put_json(
+        &app,
+        &format!("/admin/v1/providers/{id}"),
+        &cookie,
+        json!({ "name": "openai", "api_base": "https://api.example/v1", "api_key": "" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cleared["has_api_key"], false);
+    let deps = store.list_deployments().await.unwrap();
+    assert_eq!(deps[0].api_key, None);
 }
 
 /// The shapes a provider serves natively are set through the API, read back,
@@ -2322,4 +2337,203 @@ async fn forgetting_captured_turns_names_keys() {
         status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN,
         "{status}"
     );
+}
+
+#[tokio::test]
+async fn single_model_discovery_respects_access_policy() {
+    let (state, token) = setup().await;
+    let store = state.store.clone();
+    seed_dep(store.as_ref(), "org/public-model", "openai").await;
+    seed_dep(store.as_ref(), "hidden-model", "openai").await;
+
+    // Issue a restricted key that only permits `org/public-model`.
+    let public_model = store
+        .get_model_by_name("org/public-model")
+        .await
+        .unwrap()
+        .unwrap();
+    let alice = store.get_user_by_username("alice").await.unwrap().unwrap();
+    let restricted = issue_api_key(
+        store.as_ref(),
+        &alice.id,
+        Some("restricted".into()),
+        None,
+        Default::default(),
+        AccessPolicy {
+            allowed_model_ids: vec![public_model.id],
+            ..Default::default()
+        },
+        LimitColumns::default(),
+    )
+    .await
+    .unwrap();
+
+    let app = build_router(state);
+
+    // Permitted model with a slash in its id returns 200 on both OpenAI & Anthropic paths.
+    for (uri, expected_object) in [
+        ("/v1/models/org/public-model", Some("model")),
+        ("/openai/v1/models/org/public-model", Some("model")),
+        ("/anthropic/v1/models/org/public-model", None),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {}", restricted.token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "uri={uri}");
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(body["id"], "org/public-model");
+        if let Some(obj) = expected_object {
+            assert_eq!(body["object"], obj);
+        } else {
+            assert_eq!(body["type"], "model");
+        }
+    }
+
+    // Policy-denied model returns 404 (not confirmable by direct GET).
+    for uri in [
+        "/v1/models/hidden-model",
+        "/anthropic/v1/models/hidden-model",
+        "/v1/models/does-not-exist",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {}", restricted.token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "uri={uri}");
+    }
+
+    // Full-access key can retrieve `hidden-model`.
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/hidden-model")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn streaming_holds_concurrency_guard_until_stream_completes() {
+    struct HeldStreamClient {
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl UpstreamClient for HeldStreamClient {
+        async fn send(
+            &self,
+            _req: yb_providers::UpstreamRequest,
+        ) -> yb_core::Result<yb_providers::UpstreamResponse> {
+            let release = self.release.clone();
+            let s = futures::stream::unfold((release, 0u8), |(rel, step)| async move {
+                match step {
+                    0 => Some((
+                        Ok(axum::body::Bytes::from_static(
+                            b"data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+                        )),
+                        (rel, 1),
+                    )),
+                    1 => {
+                        rel.notified().await;
+                        Some((
+                            Ok(axum::body::Bytes::from_static(
+                                b"data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                            )),
+                            (rel, 2),
+                        ))
+                    }
+                    _ => None,
+                }
+            });
+            Ok(yb_providers::UpstreamResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+                body: yb_providers::ResponseBody::Stream(Box::pin(s)),
+            })
+        }
+    }
+
+    let (mut state, token) = setup().await;
+    let release = Arc::new(tokio::sync::Notify::new());
+    let client: Arc<dyn UpstreamClient> = Arc::new(HeldStreamClient {
+        release: release.clone(),
+    });
+    state.gateway = Arc::new(Gateway::new(
+        client,
+        state.router.clone(),
+        state.store.clone(),
+        Arc::new(NullLogger),
+    ));
+    state.ratelimit_enabled = true;
+
+    let key = state
+        .store
+        .verify_api_key(&yb_store::hash_token(&token))
+        .await
+        .unwrap()
+        .unwrap()
+        .api_key;
+    state
+        .store
+        .update_api_key_limits(
+            &key.id,
+            LimitColumns {
+                rpm: None,
+                tpm: None,
+                max_concurrent: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+
+    let app = build_router(state);
+    let make_req = || {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"model":"my-model","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .unwrap()
+    };
+
+    // Request 1 returns 200 headers immediately, holding its stream open.
+    let resp1 = app.clone().oneshot(make_req()).await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+
+    // While resp1's stream is unconsumed/alive, Request 2 must be rate-limited (429).
+    let resp2 = app.clone().oneshot(make_req()).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Release and drain resp1 so its GuardedStream finishes and drops the guard.
+    release.notify_one();
+    let body1 = to_bytes(resp1.into_body(), 65536).await.unwrap();
+    assert!(String::from_utf8_lossy(&body1).contains("data: [DONE]"));
+
+    // Request 3 is admitted immediately once resp1 completes.
+    let resp3 = app.oneshot(make_req()).await.unwrap();
+    assert_eq!(resp3.status(), StatusCode::OK);
+    drop(resp3);
 }

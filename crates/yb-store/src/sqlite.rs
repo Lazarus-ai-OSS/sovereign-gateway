@@ -1292,9 +1292,10 @@ impl Store for SqliteStore {
         }
         // `api_key = NULL` means "leave it alone": the admin API never reads a
         // key back out, so an edit round-trip must not blank one by omission.
+        // An explicit empty string `""` clears the stored credential to NULL.
         sqlx::query(
             "UPDATE providers SET name = ?, api_base = ?, \
-             api_key = COALESCE(?, api_key), extra = ?, updated_at = ? WHERE id = ?",
+             api_key = NULLIF(COALESCE(?, api_key), ''), extra = ?, updated_at = ? WHERE id = ?",
         )
         .bind(name)
         .bind(api_base)

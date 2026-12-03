@@ -428,9 +428,18 @@ pub enum StreamEvent {
     /// Incremental reasoning text.
     ThinkingDelta { text: String },
     /// A tool call has begun.
-    ToolUseStart { id: String, name: String },
+    ToolUseStart {
+        id: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+    },
     /// Incremental JSON for the in-progress tool call's arguments.
-    ToolUseDelta { partial_json: String },
+    ToolUseDelta {
+        partial_json: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+    },
     /// Updated token usage.
     UsageDelta { usage: Usage },
     /// Stream finished with a stop reason.
