@@ -78,7 +78,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<ChatRequest> {
         }
     }
 
-    if let Some(tc) = v.get("tool_choice") {
+    if let Some(tc) = v.get("tool_choice").filter(|v| !v.is_null()) {
         req.tool_choice = Some(parse_tool_choice(tc)?);
     }
 
@@ -588,10 +588,12 @@ pub fn decode_sse(line: &str, state: &mut SseState) -> Vec<StreamEvent> {
         }
         Some("content_block_start") => {
             let block = v.get("content_block").unwrap_or(&Value::Null);
+            let index = v.get("index").and_then(Value::as_u64).map(|i| i as usize);
             if opt_str(block, "type") == Some("tool_use") {
                 vec![StreamEvent::ToolUseStart {
                     id: opt_str(block, "id").unwrap_or_default().to_string(),
                     name: opt_str(block, "name").unwrap_or_default().to_string(),
+                    index,
                 }]
             } else {
                 vec![]
@@ -599,6 +601,7 @@ pub fn decode_sse(line: &str, state: &mut SseState) -> Vec<StreamEvent> {
         }
         Some("content_block_delta") => {
             let delta = v.get("delta").unwrap_or(&Value::Null);
+            let index = v.get("index").and_then(Value::as_u64).map(|i| i as usize);
             match opt_str(delta, "type") {
                 Some("text_delta") => vec![StreamEvent::TextDelta {
                     text: opt_str(delta, "text").unwrap_or_default().to_string(),
@@ -610,6 +613,7 @@ pub fn decode_sse(line: &str, state: &mut SseState) -> Vec<StreamEvent> {
                     partial_json: opt_str(delta, "partial_json")
                         .unwrap_or_default()
                         .to_string(),
+                    index,
                 }],
                 _ => vec![],
             }
@@ -685,7 +689,7 @@ pub fn encode_sse(events: &[StreamEvent], state: &mut EmitState) -> Vec<u8> {
                             "delta": {"type": "thinking_delta", "thinking": text}}),
                 );
             }
-            StreamEvent::ToolUseStart { id, name } => {
+            StreamEvent::ToolUseStart { id, name, .. } => {
                 ensure_started(&mut out, state);
                 close_open(&mut out, state);
                 write_event(
@@ -696,7 +700,7 @@ pub fn encode_sse(events: &[StreamEvent], state: &mut EmitState) -> Vec<u8> {
                 );
                 state.open = Some(BlockKind::Tool);
             }
-            StreamEvent::ToolUseDelta { partial_json } => {
+            StreamEvent::ToolUseDelta { partial_json, .. } => {
                 ensure_block(&mut out, state, BlockKind::Tool);
                 write_event(
                     &mut out,

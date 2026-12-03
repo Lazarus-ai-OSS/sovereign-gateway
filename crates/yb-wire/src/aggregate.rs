@@ -29,6 +29,7 @@ pub struct Aggregator {
 
 #[derive(Debug)]
 struct PartialTool {
+    index: Option<usize>,
     id: String,
     name: String,
     json: String,
@@ -50,13 +51,40 @@ impl Aggregator {
             }
             StreamEvent::TextDelta { text } => self.text.push_str(text),
             StreamEvent::ThinkingDelta { text } => self.thinking.push_str(text),
-            StreamEvent::ToolUseStart { id, name } => self.tools.push(PartialTool {
-                id: id.clone(),
-                name: name.clone(),
-                json: String::new(),
-            }),
-            StreamEvent::ToolUseDelta { partial_json } => {
-                if let Some(t) = self.tools.last_mut() {
+            StreamEvent::ToolUseStart { id, name, index } => {
+                // Upstreams occasionally repeat `id`/`name` on continuation
+                // chunks or reference an existing tool slot by `index`. Update
+                // in place rather than duplicating the tool call.
+                let existing = self.tools.iter_mut().find(|t| {
+                    (index.is_some() && t.index == *index) || (!id.is_empty() && t.id == *id)
+                });
+                if let Some(t) = existing {
+                    if t.id.is_empty() && !id.is_empty() {
+                        t.id = id.clone();
+                    }
+                    if t.name.is_empty() && !name.is_empty() {
+                        t.name = name.clone();
+                    }
+                } else {
+                    self.tools.push(PartialTool {
+                        index: *index,
+                        id: id.clone(),
+                        name: name.clone(),
+                        json: String::new(),
+                    });
+                }
+            }
+            StreamEvent::ToolUseDelta {
+                partial_json,
+                index,
+            } => {
+                let pos =
+                    index.and_then(|idx| self.tools.iter().position(|t| t.index == Some(idx)));
+                let target = match pos {
+                    Some(i) => self.tools.get_mut(i),
+                    None => self.tools.last_mut(),
+                };
+                if let Some(t) = target {
                     t.json.push_str(partial_json);
                 }
             }
@@ -89,7 +117,9 @@ impl Aggregator {
             let input = if t.json.trim().is_empty() {
                 Value::Object(Map::new())
             } else {
-                serde_json::from_str(&t.json).unwrap_or_else(|_| Value::Object(Map::new()))
+                // Preserve truncated/malformed JSON as a raw string rather than
+                // fabricating `{}` so callers can detect incomplete arguments.
+                serde_json::from_str(&t.json).unwrap_or_else(|_| Value::String(t.json))
             };
             content.push(ContentBlock::ToolUse {
                 id: t.id,
@@ -127,6 +157,7 @@ pub fn events_from_response(resp: &ChatResponse) -> Vec<StreamEvent> {
         model: resp.model.clone(),
     }];
 
+    let mut tool_idx = 0usize;
     for block in &resp.content {
         match block {
             ContentBlock::Thinking { text, .. } => {
@@ -136,12 +167,20 @@ pub fn events_from_response(resp: &ChatResponse) -> Vec<StreamEvent> {
                 events.push(StreamEvent::TextDelta { text: text.clone() })
             }
             ContentBlock::ToolUse { id, name, input } => {
+                let idx = tool_idx;
+                tool_idx += 1;
                 events.push(StreamEvent::ToolUseStart {
                     id: id.clone(),
                     name: name.clone(),
+                    index: Some(idx),
                 });
+                let partial_json = match input {
+                    Value::String(raw) => raw.clone(),
+                    other => other.to_string(),
+                };
                 events.push(StreamEvent::ToolUseDelta {
-                    partial_json: input.to_string(),
+                    partial_json,
+                    index: Some(idx),
                 });
             }
             // Tool results and images do not appear in an assistant response.
@@ -192,12 +231,15 @@ mod tests {
             StreamEvent::ToolUseStart {
                 id: "t1".into(),
                 name: "get_weather".into(),
+                index: Some(0),
             },
             StreamEvent::ToolUseDelta {
                 partial_json: "{\"city\":".into(),
+                index: Some(0),
             },
             StreamEvent::ToolUseDelta {
                 partial_json: "\"SF\"}".into(),
+                index: Some(0),
             },
         ]);
         let resp = agg.into_response("id-2");
@@ -208,6 +250,53 @@ mod tests {
                 assert_eq!(input["city"], "SF");
             }
             other => panic!("expected tool use, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn interleaved_indexed_tool_calls_and_truncated_json_stay_intact() {
+        let mut agg = Aggregator::new();
+        agg.push_all(&[
+            StreamEvent::ToolUseStart {
+                id: "c0".into(),
+                name: "weather".into(),
+                index: Some(0),
+            },
+            StreamEvent::ToolUseStart {
+                id: "c1".into(),
+                name: "time".into(),
+                index: Some(1),
+            },
+            StreamEvent::ToolUseDelta {
+                partial_json: "{\"city\":".into(),
+                index: Some(0),
+            },
+            StreamEvent::ToolUseDelta {
+                partial_json: "{\"tz\":\"UTC".into(),
+                index: Some(1),
+            },
+            StreamEvent::ToolUseDelta {
+                partial_json: "\"Denver\"}".into(),
+                index: Some(0),
+            },
+        ]);
+        let resp = agg.into_response("id-3");
+        assert_eq!(resp.content.len(), 2);
+        match &resp.content[0] {
+            ContentBlock::ToolUse { id, name, input } => {
+                assert_eq!(id, "c0");
+                assert_eq!(name, "weather");
+                assert_eq!(input["city"], "Denver");
+            }
+            other => panic!("expected tool 0, got {other:?}"),
+        }
+        match &resp.content[1] {
+            ContentBlock::ToolUse { id, name, input } => {
+                assert_eq!(id, "c1");
+                assert_eq!(name, "time");
+                assert_eq!(input, &Value::String("{\"tz\":\"UTC".into()));
+            }
+            other => panic!("expected tool 1, got {other:?}"),
         }
     }
 

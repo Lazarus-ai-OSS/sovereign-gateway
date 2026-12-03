@@ -593,8 +593,19 @@ impl Gateway {
                 stream: up_stream,
             };
 
-            let resp = match self.client.send(ureq).await {
+            // A pooled connection the upstream closed as it was reused is lost
+            // while sending the request (before any response bytes commit), so
+            // retry the same deployment once on a fresh connection before moving
+            // to the next candidate. Failed connects and timeouts are not retried.
+            let resp = match self.client.send(ureq.clone()).await {
                 Ok(r) => r,
+                Err(Error::ConnectionLost(_)) => match self.client.send(ureq).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                },
                 // Transport-level failure: try the next candidate.
                 Err(e) => {
                     last_err = Some(e);
@@ -1497,7 +1508,12 @@ async fn full_to_stream(
 ) -> Result<GatewayResponse> {
     let events = yb_wire::events_from_response(&resp);
     let mut encoder = wire::Encoder::new(surface);
-    let bytes = encoder.encode(&events);
+    encoder.set_identity(
+        format!("chatcmpl-{}", rctx.request_id),
+        rctx.created_at.timestamp(),
+    );
+    let mut bytes = encoder.encode(&events);
+    bytes.extend(encoder.finish());
     let n = bytes.len() as i64;
     let ir_json = serde_json::to_vec(&resp).unwrap_or_default();
     rctx.finish(resp.usage, status, false, ir_json, n).await;
@@ -1571,13 +1587,31 @@ impl Drop for StreamState {
     }
 }
 
+/// Whether `bytes` contains an SSE protocol line satisfying `pred`.
+/// Checks line structure directly so model prose inside JSON `data:` payloads
+/// cannot falsely trigger end-of-stream.
+fn has_sse_line(bytes: &[u8], pred: impl Fn(&str) -> bool) -> bool {
+    bytes.split(|&b| b == b'\n').any(|raw| {
+        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        std::str::from_utf8(raw).is_ok_and(&pred)
+    })
+}
+
+fn is_openai_done_line(line: &str) -> bool {
+    line.strip_prefix("data:")
+        .map(str::trim)
+        .is_some_and(|d| d == "[DONE]")
+}
+
 /// Whether these bytes carry the end of the answer in the client's dialect:
 /// what a client waits for before it stops reading.
 fn ends_stream(surface: WireFormat, bytes: &[u8], events: &[StreamEvent]) -> bool {
-    let text = String::from_utf8_lossy(bytes);
     match surface {
-        WireFormat::OpenaiChat => text.contains("data: [DONE]"),
-        WireFormat::Anthropic => text.contains("message_stop"),
+        WireFormat::OpenaiChat => has_sse_line(bytes, is_openai_done_line),
+        WireFormat::Anthropic => {
+            events.iter().any(|e| matches!(e, StreamEvent::Done { .. }))
+                || has_sse_line(bytes, |l| l.trim() == "event: message_stop")
+        }
         WireFormat::OpenaiResponses => events.iter().any(|e| matches!(e, StreamEvent::Done { .. })),
         WireFormat::Gemini => events.iter().any(|e| matches!(e, StreamEvent::Done { .. })),
     }
@@ -1762,6 +1796,10 @@ fn translate_stream(
     // A relayed Responses stream must also end in a well-formed terminal event.
     let responses_checks = relay && surface == WireFormat::OpenaiResponses;
     let mut encoder = wire::Encoder::new(surface);
+    encoder.set_identity(
+        format!("chatcmpl-{}", rctx.request_id),
+        rctx.created_at.timestamp(),
+    );
     encoder.set_prompt_cache(cache_echo.0, cache_echo.1);
     // What the client asked for on the way in decides whether usage is relayed
     // on the way out. The gateway collects it either way, for billing.
@@ -1815,6 +1853,7 @@ fn translate_stream(
                     st.buf.extend_from_slice(&chunk);
                     let mut events = Vec::new();
                     let mut native_out = Vec::new();
+                    let mut upstream_done = false;
                     while let Some(pos) = st.buf.iter().position(|&b| b == b'\n') {
                         let line: Vec<u8> = st.buf.drain(..=pos).collect();
                         if relay {
@@ -1822,6 +1861,12 @@ fn translate_stream(
                         }
                         let text = String::from_utf8_lossy(&line);
                         let line = text.trim_end_matches(['\r', '\n']);
+                        if !relay
+                            && upstream_fmt == WireFormat::OpenaiChat
+                            && is_openai_done_line(line)
+                        {
+                            upstream_done = true;
+                        }
                         if let (Some(reg), Some(d)) =
                             (st.register.clone(), line.strip_prefix("data:"))
                         {
@@ -1875,13 +1920,23 @@ fn translate_stream(
                             }
                         }
                     }
-                    if events.is_empty() && !relay || relay && native_out.is_empty() {
+                    if (!relay && events.is_empty() && !upstream_done)
+                        || (relay && native_out.is_empty())
+                    {
                         continue; // need more bytes before we have output
                     }
                     let bytes = if relay {
                         native_out
                     } else {
-                        st.encoder.encode(&events)
+                        let mut b = if events.is_empty() {
+                            Vec::new()
+                        } else {
+                            st.encoder.encode(&events)
+                        };
+                        if upstream_done {
+                            b.extend(st.encoder.finish());
+                        }
+                        b
                     };
                     if bytes.is_empty() {
                         continue;

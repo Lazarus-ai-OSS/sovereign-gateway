@@ -508,6 +508,7 @@ async fn run_serve(
         request_log: logger.clone(),
         logging,
         settings: Default::default(),
+        last_used_marked: Default::default(),
     };
 
     let app = build_router(state);

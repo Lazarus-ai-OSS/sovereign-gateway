@@ -434,10 +434,12 @@ pub fn decode_sse(line: &str, state: &mut SseState) -> Vec<StreamEvent> {
                     out.push(StreamEvent::ToolUseStart {
                         id: opt_str(fc, "name").unwrap_or_default().to_string(),
                         name: opt_str(fc, "name").unwrap_or_default().to_string(),
+                        index: None,
                     });
                     let args = fc.get("args").cloned().unwrap_or(json!({}));
                     out.push(StreamEvent::ToolUseDelta {
                         partial_json: args.to_string(),
+                        index: None,
                     });
                 }
             }
@@ -507,7 +509,7 @@ pub fn encode_sse(events: &[StreamEvent], state: &mut EmitState) -> Vec<u8> {
                 state.flush_tool(&mut out);
                 state.pending_tool = Some((name.clone(), String::new()));
             }
-            StreamEvent::ToolUseDelta { partial_json } => {
+            StreamEvent::ToolUseDelta { partial_json, .. } => {
                 if let Some((_, args)) = state.pending_tool.as_mut() {
                     args.push_str(partial_json);
                 }

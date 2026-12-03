@@ -229,4 +229,12 @@ impl Encoder {
             s.set_prompt_cache(key, retention);
         }
     }
+
+    /// Stamp a per-request stream id and Unix `created` timestamp onto OpenAI
+    /// Chat SSE chunks; a no-op on every other surface.
+    pub fn set_identity(&mut self, id: impl Into<String>, created: i64) {
+        if let Encoder::OpenaiChat(s) = self {
+            s.set_identity(id, created);
+        }
+    }
 }

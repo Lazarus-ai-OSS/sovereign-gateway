@@ -1706,3 +1706,255 @@ async fn previous_response_id_continues_a_translated_conversation() {
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn stream_prose_containing_done_or_message_stop_does_not_truncate() {
+    // 1. OpenAI Chat SSE where the model literally prints "data: [DONE]" in prose.
+    let openai_sse = MockClient::sse([
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Stop sentinel is data: [DONE] in SSE. \"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Still going!\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    ]);
+    let router = DeploymentRouter::from_models(
+        vec![ModelConfig {
+            model_name: "m".into(),
+            aliases: vec![],
+            deployments: vec![DeploymentConfig {
+                provider: "openai".into(),
+                upstream_model: "m".into(),
+                api_base: None,
+                api_key: None,
+                upstream_format: WireFormat::OpenaiChat.into(),
+                weight: 1,
+                pricing: None,
+                health_check: Default::default(),
+                health_path: None,
+                extra: Default::default(),
+            }],
+        }],
+        HashMap::new(),
+        HashMap::new(),
+        Strategy::Simple,
+    );
+    let gw = Gateway::new(
+        Arc::new(openai_sse),
+        Arc::new(router),
+        Arc::new(RecordingStore::default()),
+        Arc::new(NullLogger),
+    );
+    let req =
+        json!({"model": "m", "stream": true, "messages": [{"role": "user", "content": "hi"}]});
+    let resp = gw
+        .handle(
+            WireFormat::OpenaiChat,
+            &serde_json::to_vec(&req).unwrap(),
+            RequestCtx::new(),
+        )
+        .await
+        .unwrap();
+    let out = String::from_utf8(collect(resp).await).unwrap();
+    assert!(
+        out.contains("Still going!"),
+        "prose mentioning `data: [DONE]` must not truncate the OpenAI SSE stream: {out}"
+    );
+
+    // 2. Anthropic SSE where the model literally prints "message_stop" in prose.
+    let anthropic_sse = MockClient::sse([
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Anthropic ends with message_stop. \"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Still streaming!\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    ]);
+    let anth_router = DeploymentRouter::from_models(
+        vec![ModelConfig {
+            model_name: "m".into(),
+            aliases: vec![],
+            deployments: vec![DeploymentConfig {
+                provider: "anthropic".into(),
+                upstream_model: "m".into(),
+                api_base: None,
+                api_key: None,
+                upstream_format: WireFormat::Anthropic.into(),
+                weight: 1,
+                pricing: None,
+                health_check: Default::default(),
+                health_path: None,
+                extra: Default::default(),
+            }],
+        }],
+        HashMap::new(),
+        HashMap::new(),
+        Strategy::Simple,
+    );
+    let gw = Gateway::new(
+        Arc::new(anthropic_sse),
+        Arc::new(anth_router),
+        Arc::new(RecordingStore::default()),
+        Arc::new(NullLogger),
+    );
+    let req = json!({"model": "m", "max_tokens": 64, "stream": true, "messages": [{"role": "user", "content": "hi"}]});
+    let resp = gw
+        .handle(
+            WireFormat::Anthropic,
+            &serde_json::to_vec(&req).unwrap(),
+            RequestCtx::new(),
+        )
+        .await
+        .unwrap();
+    let out = String::from_utf8(collect(resp).await).unwrap();
+    assert!(
+        out.contains("Still streaming!"),
+        "prose mentioning `message_stop` must not truncate the Anthropic SSE stream: {out}"
+    );
+}
+
+#[tokio::test]
+async fn translated_openai_stream_without_include_usage_meters_tpm_and_stamps_identity() {
+    // Anthropic upstream -> OpenAI Chat client stream without include_usage.
+    let mock = MockClient::sse([
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"content\":[],\"usage\":{\"input_tokens\":14,\"output_tokens\":0}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":6}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    ]);
+    let router = DeploymentRouter::from_models(
+        vec![ModelConfig {
+            model_name: "m".into(),
+            aliases: vec![],
+            deployments: vec![DeploymentConfig {
+                provider: "anthropic".into(),
+                upstream_model: "m".into(),
+                api_base: None,
+                api_key: None,
+                upstream_format: WireFormat::Anthropic.into(),
+                weight: 1,
+                pricing: None,
+                health_check: Default::default(),
+                health_path: None,
+                extra: Default::default(),
+            }],
+        }],
+        HashMap::new(),
+        HashMap::new(),
+        Strategy::Simple,
+    );
+    let store = Arc::new(RecordingStore::default());
+    let gw = Gateway::new(
+        Arc::new(mock),
+        Arc::new(router),
+        store.clone(),
+        Arc::new(NullLogger),
+    );
+    let metered = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let metered_c = metered.clone();
+    let mut ctx = RequestCtx::new();
+    ctx.request_id = "req-stream-42".into();
+    ctx.token_meter = Some(yb_gateway::TokenMeter::new(move |toks| {
+        metered_c.fetch_add(toks, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let req =
+        json!({"model": "m", "stream": true, "messages": [{"role": "user", "content": "hi"}]});
+    let resp = gw
+        .handle(
+            WireFormat::OpenaiChat,
+            &serde_json::to_vec(&req).unwrap(),
+            ctx,
+        )
+        .await
+        .unwrap();
+    let out = String::from_utf8(collect(resp).await).unwrap();
+    assert!(out.contains("\"id\":\"chatcmpl-req-stream-42\""), "{out}");
+    assert!(!out.contains("\"created\":0,"), "{out}");
+    assert!(!out.contains("\"usage\""), "usage must not leak: {out}");
+    assert!(out.ends_with("data: [DONE]\n\n"), "{out}");
+    assert_eq!(metered.load(std::sync::atomic::Ordering::SeqCst), 20);
+    assert_eq!(store.telemetry()[0].input_tokens, 14);
+    assert_eq!(store.telemetry()[0].output_tokens, 6);
+}
+
+#[tokio::test]
+async fn chat_handle_retries_once_on_connection_lost() {
+    struct FlakyOnce {
+        attempts: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl UpstreamClient for FlakyOnce {
+        async fn send(
+            &self,
+            _req: yb_providers::UpstreamRequest,
+        ) -> Result<yb_providers::UpstreamResponse> {
+            let n = self
+                .attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                return Err(yb_core::Error::ConnectionLost(
+                    "stale keep-alive peer closed".into(),
+                ));
+            }
+            Ok(yb_providers::UpstreamResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: yb_providers::ResponseBody::Full(
+                    serde_json::to_vec(&json!({
+                        "id": "chatcmpl-ok",
+                        "object": "chat.completion",
+                        "created": 1,
+                        "model": "m",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "recovered"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+                    }))
+                    .unwrap(),
+                ),
+            })
+        }
+    }
+
+    let client = Arc::new(FlakyOnce {
+        attempts: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let router = DeploymentRouter::from_models(
+        vec![ModelConfig {
+            model_name: "m".into(),
+            aliases: vec![],
+            deployments: vec![DeploymentConfig {
+                provider: "openai".into(),
+                upstream_model: "m".into(),
+                api_base: None,
+                api_key: None,
+                upstream_format: WireFormat::OpenaiChat.into(),
+                weight: 1,
+                pricing: None,
+                health_check: Default::default(),
+                health_path: None,
+                extra: Default::default(),
+            }],
+        }],
+        HashMap::new(),
+        HashMap::new(),
+        Strategy::Simple,
+    );
+    let gw = Gateway::new(
+        client.clone(),
+        Arc::new(router),
+        Arc::new(RecordingStore::default()),
+        Arc::new(NullLogger),
+    );
+    let req = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+    let resp = gw
+        .handle(
+            WireFormat::OpenaiChat,
+            &serde_json::to_vec(&req).unwrap(),
+            RequestCtx::new(),
+        )
+        .await
+        .unwrap();
+    let out: Value = serde_json::from_slice(&collect(resp).await).unwrap();
+    assert_eq!(out["choices"][0]["message"]["content"], "recovered");
+    assert_eq!(client.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+}

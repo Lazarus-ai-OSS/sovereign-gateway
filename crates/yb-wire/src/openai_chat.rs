@@ -6,6 +6,8 @@
 //! than a JSON value. The emit path therefore splits IR tool-result blocks out
 //! into their own messages.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::common::*;
 use crate::error::{Result, WireError};
 use crate::ir::*;
@@ -94,7 +96,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<ChatRequest> {
         }
     }
 
-    if let Some(tc) = v.get("tool_choice") {
+    if let Some(tc) = v.get("tool_choice").filter(|v| !v.is_null()) {
         req.tool_choice = Some(parse_tool_choice(tc)?);
     }
 
@@ -405,6 +407,12 @@ pub fn parse_response(bytes: &[u8]) -> Result<ChatResponse> {
     let message = choice.get("message").unwrap_or(&Value::Null);
 
     let mut content: Vec<ContentBlock> = Vec::new();
+    if let Some(rc) = reasoning_str(message) {
+        content.push(ContentBlock::Thinking {
+            text: rc.to_string(),
+            signature: None,
+        });
+    }
     if let Some(text) = opt_str(message, "content") {
         if !text.is_empty() {
             content.push(ContentBlock::text(text));
@@ -446,7 +454,7 @@ pub fn emit_response(resp: &ChatResponse) -> Result<Vec<u8>> {
             ContentBlock::ToolUse { id, name, input } => tool_calls.push(json!({
                 "id": id,
                 "type": "function",
-                "function": {"name": name, "arguments": serde_json::to_string(input)?},
+                "function": {"name": name, "arguments": emit_arguments(input)?},
             })),
             _ => {}
         }
@@ -586,18 +594,35 @@ fn image_from_url(url: &str) -> ContentBlock {
     }
 }
 
+/// Read reasoning text from an OpenAI-compatible message or delta.
+/// DeepSeek/llama.cpp/QE emit `reasoning_content`; vLLM v0.30+ and mlx-lm
+/// emit `reasoning`.
+fn reasoning_str(v: &Value) -> Option<&str> {
+    opt_str(v, "reasoning_content")
+        .filter(|s| !s.is_empty())
+        .or_else(|| opt_str(v, "reasoning").filter(|s| !s.is_empty()))
+}
+
+/// Emit tool-call arguments as a JSON string. If the IR already holds a raw
+/// string (for example truncated JSON preserved from a stream), emit it
+/// verbatim rather than double-encoding it as a JSON string literal.
+fn emit_arguments(input: &Value) -> Result<String> {
+    match input {
+        Value::String(raw) => Ok(raw.clone()),
+        other => Ok(serde_json::to_string(other)?),
+    }
+}
+
 fn parse_assistant(m: &Value) -> Result<Vec<ContentBlock>> {
     // Reasoning text rides on the assistant message; the stream path already
     // round-trips it, and a resent history must too or a reasoning model loses
     // its own prior thinking.
     let mut pre: Vec<ContentBlock> = Vec::new();
-    if let Some(rc) = opt_str(m, "reasoning_content") {
-        if !rc.is_empty() {
-            pre.push(ContentBlock::Thinking {
-                text: rc.to_string(),
-                signature: None,
-            });
-        }
+    if let Some(rc) = reasoning_str(m) {
+        pre.push(ContentBlock::Thinking {
+            text: rc.to_string(),
+            signature: None,
+        });
     }
 
     let mut blocks = Vec::new();
@@ -709,6 +734,11 @@ fn stop_to_finish(s: &StopReason) -> &str {
 #[derive(Debug, Default)]
 pub struct SseState {
     started: bool,
+    /// Tool call indices already announced, so an upstream that repeats `id`
+    /// on every argument delta does not fragment one tool call into many.
+    started_tools: HashMap<usize, String>,
+    seen_tool_ids: HashSet<String>,
+    next_tool_index: usize,
 }
 
 /// Decode one line of an OpenAI chat SSE stream into IR events.
@@ -738,12 +768,10 @@ pub fn decode_sse(line: &str, state: &mut SseState) -> Vec<StreamEvent> {
     let mut finish: Option<StopReason> = None;
     if let Some(choice) = choice {
         let delta = choice.get("delta").unwrap_or(&Value::Null);
-        if let Some(rc) = opt_str(delta, "reasoning_content") {
-            if !rc.is_empty() {
-                out.push(StreamEvent::ThinkingDelta {
-                    text: rc.to_string(),
-                });
-            }
+        if let Some(rc) = reasoning_str(delta) {
+            out.push(StreamEvent::ThinkingDelta {
+                text: rc.to_string(),
+            });
         }
         if let Some(text) = opt_str(delta, "content") {
             if !text.is_empty() {
@@ -755,18 +783,68 @@ pub fn decode_sse(line: &str, state: &mut SseState) -> Vec<StreamEvent> {
         if let Some(calls) = opt_arr(delta, "tool_calls") {
             for c in calls {
                 let f = c.get("function").unwrap_or(&Value::Null);
-                if let Some(id) = opt_str(c, "id") {
-                    if !id.is_empty() {
-                        out.push(StreamEvent::ToolUseStart {
-                            id: id.to_string(),
-                            name: opt_str(f, "name").unwrap_or_default().to_string(),
-                        });
+                let explicit_idx = c.get("index").and_then(Value::as_u64).map(|i| i as usize);
+                let id = opt_str(c, "id").filter(|s| !s.is_empty());
+                let name = opt_str(f, "name").filter(|s| !s.is_empty());
+
+                let resolved_idx = match (explicit_idx, id) {
+                    (Some(idx), Some(id_str)) => {
+                        let already_started = state.started_tools.contains_key(&idx)
+                            || state.seen_tool_ids.contains(id_str);
+                        if !already_started {
+                            state.started_tools.insert(idx, id_str.to_string());
+                            state.seen_tool_ids.insert(id_str.to_string());
+                            state.next_tool_index = state.next_tool_index.max(idx + 1);
+                            out.push(StreamEvent::ToolUseStart {
+                                id: id_str.to_string(),
+                                name: name.unwrap_or_default().to_string(),
+                                index: Some(idx),
+                            });
+                        }
+                        Some(idx)
                     }
-                }
+                    (Some(idx), None) => {
+                        if !state.started_tools.contains_key(&idx) && name.is_some() {
+                            let synth = format!("call_{idx}");
+                            state.started_tools.insert(idx, synth.clone());
+                            state.seen_tool_ids.insert(synth.clone());
+                            state.next_tool_index = state.next_tool_index.max(idx + 1);
+                            out.push(StreamEvent::ToolUseStart {
+                                id: synth,
+                                name: name.unwrap_or_default().to_string(),
+                                index: Some(idx),
+                            });
+                        }
+                        Some(idx)
+                    }
+                    (None, Some(id_str)) => {
+                        if let Some((&idx, _)) = state
+                            .started_tools
+                            .iter()
+                            .find(|(_, v)| v.as_str() == id_str)
+                        {
+                            Some(idx)
+                        } else {
+                            let idx = state.next_tool_index;
+                            state.next_tool_index += 1;
+                            state.started_tools.insert(idx, id_str.to_string());
+                            state.seen_tool_ids.insert(id_str.to_string());
+                            out.push(StreamEvent::ToolUseStart {
+                                id: id_str.to_string(),
+                                name: name.unwrap_or_default().to_string(),
+                                index: Some(idx),
+                            });
+                            Some(idx)
+                        }
+                    }
+                    (None, None) => state.next_tool_index.checked_sub(1),
+                };
+
                 if let Some(args) = opt_str(f, "arguments") {
                     if !args.is_empty() {
                         out.push(StreamEvent::ToolUseDelta {
                             partial_json: args.to_string(),
+                            index: resolved_idx,
                         });
                     }
                 }
@@ -791,6 +869,8 @@ pub fn decode_sse(line: &str, state: &mut SseState) -> Vec<StreamEvent> {
 #[derive(Debug)]
 pub struct EmitState {
     started: bool,
+    id: String,
+    created: i64,
     model: String,
     tool_index: i64,
     usage: Option<Usage>,
@@ -801,8 +881,10 @@ pub struct EmitState {
     ///
     /// A real stream sends the finish chunk, *then* a separate choices-less
     /// usage chunk, then `[DONE]` — so `Done` reaches this encoder before the
-    /// usage does. Writing `[DONE]` eagerly would put usage after the sentinel,
-    /// where no client reads it.
+    /// usage does. Writing `[DONE]` eagerly would put usage after the sentinel
+    /// (breaking `include_usage: true`) and stop the gateway reading the
+    /// upstream's trailing usage/timings chunk (breaking TPM metering even when
+    /// `include_usage: false`).
     pending_done: bool,
 }
 
@@ -810,6 +892,8 @@ impl Default for EmitState {
     fn default() -> Self {
         EmitState {
             started: false,
+            id: "chatcmpl_stream".to_string(),
+            created: 0,
             model: String::new(),
             tool_index: -1,
             usage: None,
@@ -820,6 +904,12 @@ impl Default for EmitState {
 }
 
 impl EmitState {
+    /// Set the per-stream completion id and Unix `created` timestamp.
+    pub fn set_identity(&mut self, id: impl Into<String>, created: i64) {
+        self.id = id.into();
+        self.created = created;
+    }
+
     /// Relay token usage on this stream, as `stream_options.include_usage`
     /// requests. The gateway always collects usage upstream for billing; this
     /// governs only whether it is passed on to the client.
@@ -829,17 +919,20 @@ impl EmitState {
 
     /// Close a stream that ended while still waiting for usage.
     ///
-    /// Returns the bytes still owed — the usage chunk if any arrived, and the
-    /// `[DONE]` sentinel — so an upstream that hangs up after `finish_reason`
-    /// without ever sending usage still terminates the client's stream.
+    /// Returns the bytes still owed — the usage chunk if requested and any
+    /// arrived, plus the `[DONE]` sentinel — so an upstream that hangs up after
+    /// `finish_reason` without ever sending usage still terminates the client's
+    /// stream.
     pub fn finish(&mut self) -> Vec<u8> {
         if !self.pending_done {
             return Vec::new();
         }
         self.pending_done = false;
         let mut out = String::new();
-        if let Some(u) = self.usage {
-            write_usage_chunk(&mut out, self, &u);
+        if self.include_usage {
+            if let Some(u) = self.usage {
+                write_usage_chunk(&mut out, self, &u);
+            }
         }
         out.push_str("data: [DONE]\n\n");
         out.into_bytes()
@@ -864,14 +957,24 @@ pub fn encode_sse(events: &[StreamEvent], state: &mut EmitState) -> Vec<u8> {
                 ensure_started(&mut out, state);
                 write_chunk(&mut out, state, json!({"reasoning_content": text}), None);
             }
-            StreamEvent::ToolUseStart { id, name } => {
+            StreamEvent::ToolUseStart { id, name, index } => {
                 ensure_started(&mut out, state);
-                state.tool_index += 1;
+                let idx = match index {
+                    Some(i) => {
+                        let i = *i as i64;
+                        state.tool_index = state.tool_index.max(i);
+                        i
+                    }
+                    None => {
+                        state.tool_index += 1;
+                        state.tool_index
+                    }
+                };
                 write_chunk(
                     &mut out,
                     state,
                     json!({"tool_calls": [{
-                        "index": state.tool_index,
+                        "index": idx,
                         "id": id,
                         "type": "function",
                         "function": {"name": name, "arguments": ""}
@@ -879,9 +982,14 @@ pub fn encode_sse(events: &[StreamEvent], state: &mut EmitState) -> Vec<u8> {
                     None,
                 );
             }
-            StreamEvent::ToolUseDelta { partial_json } => {
+            StreamEvent::ToolUseDelta {
+                partial_json,
+                index,
+            } => {
                 ensure_started(&mut out, state);
-                let idx = state.tool_index.max(0);
+                let idx = index
+                    .map(|i| i as i64)
+                    .unwrap_or_else(|| state.tool_index.max(0));
                 write_chunk(
                     &mut out,
                     state,
@@ -891,10 +999,12 @@ pub fn encode_sse(events: &[StreamEvent], state: &mut EmitState) -> Vec<u8> {
             }
             StreamEvent::UsageDelta { usage } => {
                 state.usage.get_or_insert_default().merge(usage);
-                // The usage we were holding [DONE] for: relay it and close.
+                // The usage we were holding [DONE] for: relay it (when asked) and close.
                 if state.pending_done {
-                    if let Some(u) = state.usage {
-                        write_usage_chunk(&mut out, state, &u);
+                    if state.include_usage {
+                        if let Some(u) = state.usage {
+                            write_usage_chunk(&mut out, state, &u);
+                        }
                     }
                     out.push_str("data: [DONE]\n\n");
                     state.pending_done = false;
@@ -910,18 +1020,19 @@ pub fn encode_sse(events: &[StreamEvent], state: &mut EmitState) -> Vec<u8> {
                 );
                 // OpenAI sends usage as a final chunk with an empty `choices`
                 // array, after the one carrying `finish_reason` and before
-                // [DONE] — and only when the caller asked.
+                // [DONE]. Always hold [DONE] until usage arrives (or the
+                // upstream ends) so the gateway records real usage and TPM even
+                // when `include_usage` is false; relay the usage chunk only
+                // when the caller asked for it.
                 match (state.include_usage, state.usage) {
-                    // Usage already in hand (it shared a line with the finish
-                    // reason): emit and close now.
                     (true, Some(u)) => {
                         write_usage_chunk(&mut out, state, &u);
                         out.push_str("data: [DONE]\n\n");
                     }
-                    // Asked for, not yet arrived: hold [DONE] back for it. The
-                    // usual case — upstreams send it on the *next* line.
-                    (true, None) => state.pending_done = true,
-                    (false, _) => out.push_str("data: [DONE]\n\n"),
+                    (false, Some(_)) => {
+                        out.push_str("data: [DONE]\n\n");
+                    }
+                    (_, None) => state.pending_done = true,
                 }
             }
         }
@@ -939,9 +1050,9 @@ fn ensure_started(out: &mut String, state: &mut EmitState) {
 /// The trailing usage-only chunk: same envelope, no choices, a `usage` object.
 fn write_usage_chunk(out: &mut String, state: &EmitState, u: &Usage) {
     let chunk = json!({
-        "id": "chatcmpl_stream",
+        "id": state.id,
         "object": "chat.completion.chunk",
-        "created": 0,
+        "created": state.created,
         "model": state.model,
         "choices": [],
         "usage": emit_usage(u),
@@ -953,9 +1064,9 @@ fn write_usage_chunk(out: &mut String, state: &EmitState, u: &Usage) {
 
 fn write_chunk(out: &mut String, state: &EmitState, delta: Value, finish_reason: Option<&str>) {
     let chunk = json!({
-        "id": "chatcmpl_stream",
+        "id": state.id,
         "object": "chat.completion.chunk",
-        "created": 0,
+        "created": state.created,
         "model": state.model,
         "choices": [{
             "index": 0,
@@ -1172,5 +1283,137 @@ mod tests {
         assert!(!events
             .iter()
             .any(|e| matches!(e, StreamEvent::UsageDelta { .. })));
+    }
+
+    #[test]
+    fn null_tool_choice_is_accepted_as_unset() {
+        let req = parse_request(
+            br#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":null}"#,
+        )
+        .expect("tool_choice: null must not fail");
+        assert!(req.tool_choice.is_none());
+    }
+
+    #[test]
+    fn reasoning_field_is_read_in_sse_history_and_buffered_response() {
+        // vLLM v0.30+ and mlx-lm emit `reasoning` instead of `reasoning_content`.
+        let mut st = SseState::default();
+        let evs = decode_sse(
+            r#"data: {"model":"m","choices":[{"index":0,"delta":{"reasoning":"step 1"}}]}"#,
+            &mut st,
+        );
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, StreamEvent::ThinkingDelta { text } if text == "step 1")));
+
+        let req = parse_request(
+            br#"{"model":"m","messages":[{"role":"assistant","reasoning":"prior thought","content":"hi"}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            &req.messages[0].content[0],
+            ContentBlock::Thinking { text, .. } if text == "prior thought"
+        ));
+
+        let resp = parse_response(
+            br#"{"id":"1","model":"m","choices":[{"message":{"role":"assistant","reasoning":"thought","content":"answer"},"finish_reason":"stop"}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            &resp.content[0],
+            ContentBlock::Thinking { text, .. } if text == "thought"
+        ));
+    }
+
+    #[test]
+    fn repeated_tool_id_does_not_fragment_and_indices_stay_intact() {
+        let mut st = SseState::default();
+        let lines = [
+            r#"data: {"model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"calc","arguments":"{\"a\":"}}]}}]}"#,
+            r#"data: {"model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"calc","arguments":"1}"}}]}}]}"#,
+            r#"data: {"model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"x\"}"}}]}}]}"#,
+        ];
+        let mut events = Vec::new();
+        for l in lines {
+            events.extend(decode_sse(l, &mut st));
+        }
+        let starts: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, StreamEvent::ToolUseStart { .. }))
+            .collect();
+        assert_eq!(starts.len(), 2, "repeated id must not start a second call");
+
+        let mut agg = crate::Aggregator::new();
+        agg.push_all(&events);
+        let resp = agg.into_response("r1");
+        assert_eq!(resp.content.len(), 2);
+        match &resp.content[0] {
+            ContentBlock::ToolUse { id, name, input } => {
+                assert_eq!(id, "call_1");
+                assert_eq!(name, "calc");
+                assert_eq!(input["a"], 1);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn truncated_tool_arguments_are_preserved_verbatim() {
+        let resp = ChatResponse {
+            id: "r2".into(),
+            model: "m".into(),
+            content: vec![ContentBlock::ToolUse {
+                id: "call_1".into(),
+                name: "search".into(),
+                input: Value::String("{\"q\":\"unterminated".into()),
+            }],
+            stop_reason: StopReason::MaxTokens,
+            usage: Usage::default(),
+            prompt_cache_key: None,
+            prompt_cache_retention: None,
+        };
+        let bytes = emit_response(&resp).unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            v["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"q\":\"unterminated"
+        );
+    }
+
+    #[test]
+    fn stream_identity_and_deferred_done_without_include_usage() {
+        let mut st = EmitState::default();
+        st.set_identity("chatcmpl-abc123", 1_700_000_000);
+        st.set_include_usage(false);
+        let part1 = String::from_utf8(encode_sse(
+            &[
+                StreamEvent::MessageStart { model: "m".into() },
+                StreamEvent::TextDelta { text: "hi".into() },
+                StreamEvent::Done {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ],
+            &mut st,
+        ))
+        .unwrap();
+        // [DONE] is held back until trailing usage arrives so the gateway can
+        // read upstream usage/timings for TPM even when include_usage is false.
+        assert!(!part1.contains("data: [DONE]"));
+        assert!(part1.contains("\"id\":\"chatcmpl-abc123\""));
+        assert!(part1.contains("\"created\":1700000000"));
+
+        let part2 = String::from_utf8(encode_sse(
+            &[StreamEvent::UsageDelta {
+                usage: Usage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    ..Default::default()
+                },
+            }],
+            &mut st,
+        ))
+        .unwrap();
+        assert!(!part2.contains("\"usage\""));
+        assert_eq!(part2, "data: [DONE]\n\n");
     }
 }

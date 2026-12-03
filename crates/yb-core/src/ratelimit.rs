@@ -68,6 +68,15 @@ impl Bucket {
         self.last = now;
     }
 
+    fn set_capacity(&mut self, capacity: f64, window: Duration, now: Timestamp) {
+        // Accrue tokens earned under the prior rate up to `now`, then apply the
+        // new ceiling and refill rate so live limit edits take effect at once.
+        self.refill(now);
+        self.capacity = capacity;
+        self.refill_per_sec = capacity / window.as_secs_f64().max(0.001);
+        self.tokens = self.tokens.min(self.capacity);
+    }
+
     fn take(&mut self, cost: f64, now: Timestamp) -> (bool, Duration) {
         self.refill(now);
         if self.tokens >= cost {
@@ -134,7 +143,7 @@ impl Limiter {
             let bucket = entry
                 .rpm
                 .get_or_insert_with(|| Bucket::new(limits.rpm as f64, self.window, now));
-            bucket.capacity = limits.rpm as f64;
+            bucket.set_capacity(limits.rpm as f64, self.window, now);
             let (ok, retry) = bucket.take(1.0, now);
             if !ok {
                 return (
@@ -167,11 +176,10 @@ impl Limiter {
         let bucket = entry
             .tpm
             .get_or_insert_with(|| Bucket::new(limits.tpm as f64, self.window, now));
-        bucket.capacity = limits.tpm as f64;
+        bucket.set_capacity(limits.tpm as f64, self.window, now);
         // The tokens were spent whether or not the bucket held them, so they
         // are always taken: a turn larger than what is left leaves a debt the
         // refill pays off before the next request is admitted.
-        bucket.refill(now);
         bucket.tokens -= tokens as f64;
         bucket.tokens < 1.0
     }
@@ -186,9 +194,10 @@ impl Limiter {
         let bucket = entry
             .tpm
             .get_or_insert_with(|| Bucket::new(limits.tpm as f64, self.window, now));
-        bucket.refill(now);
+        bucket.set_capacity(limits.tpm as f64, self.window, now);
         if bucket.tokens < 1.0 {
-            let secs = 1.0 / bucket.refill_per_sec.max(1e-9);
+            let deficit = (1.0 - bucket.tokens).max(1.0);
+            let secs = deficit / bucket.refill_per_sec.max(1e-9);
             (
                 true,
                 Duration::from_secs_f64(secs).max(Duration::from_secs(1)),
@@ -264,5 +273,47 @@ mod tests {
             assert_eq!(d2.reason, "concurrency");
         }
         assert!(lim.check("k", limits, now).0.allowed);
+    }
+
+    #[test]
+    fn live_limit_update_recomputes_refill_rate() {
+        let lim = Limiter::new(Duration::from_secs(60));
+        let slow = Limits {
+            rpm: 60, // 1 req/s
+            tpm: 60, // 1 tok/s
+            max_concurrent: 0,
+        };
+        let fast = Limits {
+            rpm: 600, // 10 req/s
+            tpm: 600, // 10 tok/s
+            max_concurrent: 0,
+        };
+        let t0 = Utc::now();
+        // Drain the slow RPM bucket completely.
+        for _ in 0..60 {
+            assert!(lim.check("k", slow, t0).0.allowed);
+        }
+        assert!(!lim.check("k", slow, t0).0.allowed);
+
+        // Raise the limit to 600 RPM (10/sec) and step 1s forward: must admit 10
+        // requests (not stay pinned to the old 1/sec refill rate).
+        let (d0, _) = lim.check("k", fast, t0);
+        assert!(!d0.allowed);
+        assert!(d0.retry_after <= Duration::from_millis(150));
+
+        let t1 = t0 + chrono::Duration::seconds(1);
+        for _ in 0..10 {
+            assert!(lim.check("k", fast, t1).0.allowed);
+        }
+        assert!(!lim.check("k", fast, t1).0.allowed);
+
+        // Same for TPM: exhaust under slow (60/min), switch to fast (600/min),
+        // advance 2s (20 tokens refilled) so a 10-token deficit recovers.
+        assert!(lim.charge_tokens("k", slow, 70, t0));
+        let (ex0, _) = lim.tpm_exhausted("k", fast, t0);
+        assert!(ex0);
+        let t2 = t0 + chrono::Duration::seconds(2);
+        let (ex2, _) = lim.tpm_exhausted("k", fast, t2);
+        assert!(!ex2, "higher TPM refill rate must pay down deficit faster");
     }
 }

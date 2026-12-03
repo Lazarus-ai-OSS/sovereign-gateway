@@ -723,6 +723,22 @@ async fn omitting_the_api_key_on_update_keeps_it() {
         Some("sk-secret"),
         "the key must survive"
     );
+
+    // Passing an explicit empty string clears the stored key back to None.
+    let cleared = store
+        .update_provider(
+            &p.id,
+            "openai-prod",
+            Some("https://x.test/v1"),
+            Some(""),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        cleared.api_key, None,
+        "an explicit empty string must clear the stored provider key"
+    );
 }
 
 /// A provider's natively served shapes round-trip, reach its deployments, and

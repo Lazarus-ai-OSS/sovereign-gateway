@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 
 use yb_core::config::DeploymentMode;
 use yb_core::principal::KeyAuth;
-use yb_core::ratelimit::Limits;
+use yb_core::ratelimit::{ConcurrencyGuard, Limits};
 use yb_core::spend::{BudgetAction, SubjectType};
 use yb_core::{
     new_id, now, AccessPolicy, EmbedFormat, Error, MediaFormat, UpstreamFormat, WireFormat,
@@ -85,9 +85,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1beta/*path", get(gemini_models).post(gemini))
         // Shared discovery path defaults to the OpenAI shape.
         .route("/v1/models", get(models_openai))
+        .route("/v1/models/*id", get(model_openai))
         // --- explicit per-shape prefixes ------------------------------------
         .route("/anthropic/v1/messages", post(anthropic_messages))
         .route("/anthropic/v1/models", get(models_anthropic))
+        .route("/anthropic/v1/models/*id", get(model_anthropic))
         .route("/openai/v1/chat/completions", post(openai_chat))
         .route("/openai/v1/responses", post(openai_responses))
         .route(
@@ -115,6 +117,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/voyage/v1/multimodalembeddings", post(voyage_embeddings))
         .route("/cohere/v2/embed", post(cohere_embed))
         .route("/openai/v1/models", get(models_openai))
+        .route("/openai/v1/models/*id", get(model_openai))
         .route("/gemini/v1beta/*path", get(gemini_models).post(gemini));
 
     if state.mode == DeploymentMode::Selfhosted {
@@ -313,14 +316,39 @@ async fn models_openai(State(state): State<AppState>, headers: HeaderMap) -> Res
     let data: Vec<_> = listed_models(&state, &access)
         .await
         .into_iter()
-        .map(|model| {
-            json!({
-                "id": model.name, "object": "model", "created": 0, "owned_by": "gateway",
-                "mode": model.mode, "supports_vision": model.vision,
-            })
-        })
+        .map(openai_model_json)
         .collect();
     Json(json!({ "object": "list", "data": data })).into_response()
+}
+
+fn openai_model_json(model: ListedModel) -> serde_json::Value {
+    json!({
+        "id": model.name, "object": "model", "created": 0, "owned_by": "gateway",
+        "mode": model.mode, "supports_vision": model.vision,
+    })
+}
+
+/// `GET /v1/models/{id}` and `/openai/v1/models/{id}` — single OpenAI-shaped
+/// model lookup, filtered by the caller's access policy so hidden models are
+/// not confirmable directly.
+async fn model_openai(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let access = match discovery_access(&state, &headers).await {
+        Ok(a) => a,
+        Err(e) => return error_response(&e),
+    };
+    let id = id.trim_start_matches('/');
+    match listed_models(&state, &access)
+        .await
+        .into_iter()
+        .find(|m| m.name == id)
+    {
+        Some(model) => Json(openai_model_json(model)).into_response(),
+        None => error_response(&Error::NotFound(format!("model {id}"))),
+    }
 }
 
 /// `GET /anthropic/v1/models` — Anthropic-shaped model list.
@@ -341,6 +369,30 @@ async fn models_anthropic(State(state): State<AppState>, headers: HeaderMap) -> 
         "last_id": ids.last(),
     }))
     .into_response()
+}
+
+/// `GET /anthropic/v1/models/{id}` — single Anthropic-shaped model lookup.
+async fn model_anthropic(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let access = match discovery_access(&state, &headers).await {
+        Ok(a) => a,
+        Err(e) => return error_response(&e),
+    };
+    let id = id.trim_start_matches('/');
+    if model_names(&state, &access).await.iter().any(|m| m == id) {
+        Json(json!({
+            "type": "model",
+            "id": id,
+            "display_name": id,
+            "created_at": "1970-01-01T00:00:00Z",
+        }))
+        .into_response()
+    } else {
+        error_response(&Error::NotFound(format!("model {id}")))
+    }
 }
 
 /// `GET /v1beta/models` and `/gemini/v1beta/models` — Gemini-shaped model list.
@@ -668,8 +720,9 @@ async fn run_call(state: AppState, headers: HeaderMap, call: Call) -> Response {
     // 2. Rate limiting (preflight RPM + concurrency + TPM exhaustion).
     let limits = resolve_limits(&keyauth);
     let scope = keyauth.api_key.id.clone();
-    // Held for the duration of this handler; releases the concurrency slot on drop.
-    let _guard = if state.ratelimit_enabled {
+    // Held until a non-streaming response is built or a streaming response
+    // finishes / is dropped by the client.
+    let guard = if state.ratelimit_enabled {
         let at = now();
         let (decision, guard) = state.limiter.check(&scope, limits, at);
         if !decision.allowed {
@@ -735,8 +788,16 @@ async fn run_call(state: AppState, headers: HeaderMap, call: Call) -> Response {
         token_meter,
     };
 
-    // Best-effort last-used bookkeeping; never fails the request.
-    let _ = state.store.mark_api_key_used(&keyauth.api_key.id).await;
+    // Best-effort, throttled last-used bookkeeping off the request hot path so
+    // concurrent traffic on one API key never serializes on an `api_keys` row
+    // lock.
+    if state.should_mark_key_used(&keyauth.api_key.id) {
+        let store = state.store.clone();
+        let key_id = keyauth.api_key.id.clone();
+        tokio::spawn(async move {
+            let _ = store.mark_api_key_used(&key_id).await;
+        });
+    }
 
     let result = match call {
         Call::Turn(UpstreamFormat::Chat(f), body) => state.gateway.handle(f, &body, ctx).await,
@@ -763,7 +824,7 @@ async fn run_call(state: AppState, headers: HeaderMap, call: Call) -> Response {
         }
     };
     match result {
-        Ok(resp) => gateway_response_into_axum(resp),
+        Ok(resp) => gateway_response_into_axum(resp, guard),
         Err(e) => error_response(&e),
     }
 }
@@ -920,20 +981,48 @@ pub(crate) fn to_hex(bytes: &[u8]) -> String {
 
 // ---- response mapping ----------------------------------------------------
 
+/// Wraps a streaming response body so the caller's concurrency slot remains
+/// reserved until the stream finishes or the client disconnects.
+struct GuardedStream<S> {
+    inner: S,
+    _guard: Option<ConcurrencyGuard>,
+}
+
+impl<S: futures::Stream + Unpin> futures::Stream for GuardedStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::pin::Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
 /// Convert a [`GatewayResponse`] into an axum [`Response`], preserving status
 /// and headers and streaming the body when the gateway streamed it.
-fn gateway_response_into_axum(resp: GatewayResponse) -> Response {
+fn gateway_response_into_axum(resp: GatewayResponse, guard: Option<ConcurrencyGuard>) -> Response {
     match resp {
         GatewayResponse::Full {
             status,
             headers,
             body,
-        } => build_response(status, headers, Body::from(body)),
+        } => {
+            drop(guard);
+            build_response(status, headers, Body::from(body))
+        }
         GatewayResponse::Stream {
             status,
             headers,
             stream,
-        } => build_response(status, headers, Body::from_stream(stream)),
+        } => build_response(
+            status,
+            headers,
+            Body::from_stream(GuardedStream {
+                inner: stream,
+                _guard: guard,
+            }),
+        ),
     }
 }
 

@@ -67,7 +67,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<ChatRequest> {
             }
         }
     }
-    if let Some(tc) = v.get("tool_choice") {
+    if let Some(tc) = v.get("tool_choice").filter(|v| !v.is_null()) {
         req.tool_choice = Some(parse_tool_choice(tc)?);
     }
     if let Some(r) = v.get("reasoning") {
@@ -645,7 +645,7 @@ pub fn emit_response(resp: &ChatResponse) -> Result<Vec<u8>> {
                         "content": std::mem::take(&mut text_parts)}));
                 }
                 output.push(json!({"type": "function_call", "call_id": id, "name": name,
-                    "arguments": serde_json::to_string(input)?, "status": "completed"}));
+                    "arguments": emit_arguments(input)?, "status": "completed"}));
             }
             _ => {}
         }
@@ -721,6 +721,13 @@ fn parse_arguments(s: Option<&str>) -> Value {
     match s {
         Some(s) if !s.is_empty() => serde_json::from_str(s).unwrap_or_else(|_| json!(s)),
         _ => json!({}),
+    }
+}
+
+fn emit_arguments(input: &Value) -> Result<String> {
+    match input {
+        Value::String(raw) => Ok(raw.clone()),
+        other => Ok(serde_json::to_string(other)?),
     }
 }
 
@@ -805,11 +812,16 @@ pub fn decode_sse(line: &str, state: &mut SseState) -> Vec<StreamEvent> {
         }
         Some("response.output_item.added") => {
             let item = v.get("item").unwrap_or(&Value::Null);
+            let index = v
+                .get("output_index")
+                .and_then(Value::as_u64)
+                .map(|i| i as usize);
             if opt_str(item, "type") == Some("function_call") {
                 state.stop_reason = Some(StopReason::ToolUse);
                 vec![StreamEvent::ToolUseStart {
                     id: opt_str(item, "call_id").unwrap_or_default().to_string(),
                     name: opt_str(item, "name").unwrap_or_default().to_string(),
+                    index,
                 }]
             } else {
                 vec![]
@@ -817,6 +829,10 @@ pub fn decode_sse(line: &str, state: &mut SseState) -> Vec<StreamEvent> {
         }
         Some("response.function_call_arguments.delta") => vec![StreamEvent::ToolUseDelta {
             partial_json: opt_str(&v, "delta").unwrap_or_default().to_string(),
+            index: v
+                .get("output_index")
+                .and_then(Value::as_u64)
+                .map(|i| i as usize),
         }],
         Some("response.completed") | Some("response.incomplete") | Some("response.failed") => {
             let mut out = Vec::new();
@@ -981,7 +997,7 @@ pub fn encode_sse(events: &[StreamEvent], state: &mut EmitState) -> Vec<u8> {
                     "output_index": index, "content_index": 0, "delta": text}),
                 );
             }
-            StreamEvent::ToolUseStart { id, name } => {
+            StreamEvent::ToolUseStart { id, name, .. } => {
                 close_open(&mut out, state);
                 let index = state.next_index;
                 state.next_index += 1;
@@ -1003,7 +1019,7 @@ pub fn encode_sse(events: &[StreamEvent], state: &mut EmitState) -> Vec<u8> {
                     args: String::new(),
                 });
             }
-            StreamEvent::ToolUseDelta { partial_json } => {
+            StreamEvent::ToolUseDelta { partial_json, .. } => {
                 if let Some(OpenItem::Tool {
                     id, index, args, ..
                 }) = state.open.as_mut()

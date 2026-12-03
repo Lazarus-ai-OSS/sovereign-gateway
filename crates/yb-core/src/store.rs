@@ -153,6 +153,7 @@ pub trait Store: Send + Sync {
     /// Replace a provider's endpoint settings. `api_key: None` leaves the
     /// stored credential untouched — the admin API never reads a key back out,
     /// so an edit round-trip must not be able to blank one by omission.
+    /// `api_key: Some("")` explicitly clears the stored credential to `NULL`.
     async fn update_provider(
         &self,
         id: &str,
