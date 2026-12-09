@@ -90,6 +90,11 @@ async fn setup() -> (AppState, String) {
             health_check: Default::default(),
             health_path: None,
             extra: Default::default(),
+            context_length: None,
+            max_completion_tokens: None,
+            reasoning_efforts: Vec::new(),
+            vision: None,
+            max_concurrency: None,
         }],
     }];
 
@@ -1086,6 +1091,8 @@ async fn seed_dep(store: &dyn Store, model_name: &str, provider: &str) {
         pricing: None,
         health_check: Default::default(),
         health_path: None,
+        capabilities: Default::default(),
+        max_concurrency: None,
     };
     store.create_deployment(&dep).await.unwrap();
 }
@@ -2111,6 +2118,8 @@ async fn model_discovery_says_what_each_model_does() {
             pricing: None,
             health_check: Default::default(),
             health_path: None,
+            capabilities: Default::default(),
+            max_concurrency: None,
         })
         .await
         .unwrap();
@@ -2536,4 +2545,317 @@ async fn streaming_holds_concurrency_guard_until_stream_completes() {
     let resp3 = app.oneshot(make_req()).await.unwrap();
     assert_eq!(resp3.status(), StatusCode::OK);
     drop(resp3);
+}
+
+#[tokio::test]
+async fn model_discovery_exposes_providers_and_aggregated_capabilities() {
+    let (state, token) = setup().await;
+    let store = state.store.clone();
+
+    // Provider with vision=true at provider level, overridden to false on one
+    // text-only deployment.
+    let vp = store.ensure_provider("vision-host").await.unwrap();
+    store
+        .update_provider(
+            &vp.id,
+            &vp.name,
+            None,
+            None,
+            &yb_core::Extra {
+                vision: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Single-deployment model with full capability metadata.
+    store
+        .create_deployment(&yb_core::NewDeployment {
+            model_name: "local-reasoner".into(),
+            provider_name: "local-engine".into(),
+            upstream_model: "local-reasoner".into(),
+            upstream_format: WireFormat::OpenaiChat.into(),
+            weight: 1,
+            pricing: None,
+            health_check: Default::default(),
+            health_path: None,
+            capabilities: yb_core::DeploymentCapabilities {
+                context_length: Some(131072),
+                max_completion_tokens: Some(8192),
+                reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
+                vision: Some(true),
+                rest: Default::default(),
+            },
+            max_concurrency: Some(1),
+        })
+        .await
+        .unwrap();
+
+    // Deployment overriding provider extra.vision=true -> false.
+    store
+        .create_deployment(&yb_core::NewDeployment {
+            model_name: "text-only".into(),
+            provider_name: "vision-host".into(),
+            upstream_model: "text-only".into(),
+            upstream_format: WireFormat::OpenaiChat.into(),
+            weight: 1,
+            pricing: None,
+            health_check: Default::default(),
+            health_path: None,
+            capabilities: yb_core::DeploymentCapabilities {
+                vision: Some(false),
+                ..Default::default()
+            },
+            max_concurrency: None,
+        })
+        .await
+        .unwrap();
+
+    // Multi-deployment model: limits take min, reasoning_efforts intersect,
+    // providers list distinct reachable providers.
+    store
+        .create_deployment(&yb_core::NewDeployment {
+            model_name: "shared-model".into(),
+            provider_name: "provider-a".into(),
+            upstream_model: "shared-a".into(),
+            upstream_format: WireFormat::OpenaiChat.into(),
+            weight: 1,
+            pricing: None,
+            health_check: Default::default(),
+            health_path: None,
+            capabilities: yb_core::DeploymentCapabilities {
+                context_length: Some(200000),
+                max_completion_tokens: Some(16384),
+                reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
+                vision: None,
+                rest: Default::default(),
+            },
+            max_concurrency: None,
+        })
+        .await
+        .unwrap();
+    store
+        .create_deployment(&yb_core::NewDeployment {
+            model_name: "shared-model".into(),
+            provider_name: "provider-b".into(),
+            upstream_model: "shared-b".into(),
+            upstream_format: WireFormat::OpenaiChat.into(),
+            weight: 1,
+            pricing: None,
+            health_check: Default::default(),
+            health_path: None,
+            capabilities: yb_core::DeploymentCapabilities {
+                context_length: Some(65536),
+                max_completion_tokens: Some(4096),
+                reasoning_efforts: vec!["medium".into(), "high".into(), "xhigh".into()],
+                vision: None,
+                rest: Default::default(),
+            },
+            max_concurrency: None,
+        })
+        .await
+        .unwrap();
+
+    // Restricted key denying provider-b should only see provider-a's limits.
+    let provider_b_id = provider_id(store.as_ref(), "provider-b").await;
+    let alice = store.get_user_by_username("alice").await.unwrap().unwrap();
+    let restricted = issue_api_key(
+        store.as_ref(),
+        &alice.id,
+        Some("no-provider-b".into()),
+        None,
+        Default::default(),
+        AccessPolicy {
+            denied_provider_ids: vec![provider_b_id],
+            ..Default::default()
+        },
+        LimitColumns::default(),
+    )
+    .await
+    .unwrap();
+
+    let app = build_router(state);
+
+    // Full-access list + single-model lookup.
+    let (status, list) = get_as(&app, "/v1/models", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    let entry = |id: &str| {
+        list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("{id} missing from {list}"))
+    };
+
+    let local = entry("local-reasoner");
+    assert_eq!(local["owned_by"], "gateway");
+    assert_eq!(local["providers"], json!(["local-engine"]));
+    assert_eq!(local["context_length"], 131072);
+    assert_eq!(local["max_completion_tokens"], 8192);
+    assert_eq!(local["reasoning_efforts"], json!(["low", "medium", "high"]));
+    assert_eq!(local["supports_vision"], true);
+
+    // Single-model GET returns the exact same enriched object.
+    let (status, single) = get_as(&app, "/v1/models/local-reasoner", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(single, local);
+
+    // Per-deployment vision=false overrides provider extra.vision=true, and
+    // unset capability fields are omitted from the JSON object.
+    let text_only = entry("text-only");
+    assert_eq!(text_only["supports_vision"], false);
+    assert_eq!(text_only["providers"], json!(["vision-host"]));
+    assert!(text_only.get("context_length").is_none());
+    assert!(text_only.get("max_completion_tokens").is_none());
+    assert!(text_only.get("reasoning_efforts").is_none());
+
+    // Multi-deployment aggregation across reachable providers.
+    let shared = entry("shared-model");
+    assert_eq!(shared["providers"], json!(["provider-a", "provider-b"]));
+    assert_eq!(shared["context_length"], 65536);
+    assert_eq!(shared["max_completion_tokens"], 4096);
+    assert_eq!(shared["reasoning_efforts"], json!(["medium", "high"]));
+
+    // Policy-restricted key sees only provider-a's limits and provider list.
+    let (status, shared_restricted) =
+        get_as(&app, "/v1/models/shared-model", &restricted.token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(shared_restricted["providers"], json!(["provider-a"]));
+    assert_eq!(shared_restricted["context_length"], 200000);
+    assert_eq!(shared_restricted["max_completion_tokens"], 16384);
+    assert_eq!(
+        shared_restricted["reasoning_efforts"],
+        json!(["low", "medium", "high"])
+    );
+}
+
+#[tokio::test]
+async fn admin_deployments_create_and_patch_validate_metadata_and_concurrency() {
+    use yb_core::Router;
+    let (state, token) = setup().await;
+    let store = state.store.clone();
+    let router = state.router.clone();
+    let cookie = admin_cookie(store.as_ref()).await;
+    let app = build_router(state);
+
+    // Reject invalid bounds on POST /admin/v1/deployments.
+    for bad in [
+        json!({
+            "model_name": "m1", "provider": "p1", "upstream_model": "u1",
+            "upstream_format": "openai_chat", "max_concurrency": 0
+        }),
+        json!({
+            "model_name": "m1", "provider": "p1", "upstream_model": "u1",
+            "upstream_format": "openai_chat", "context_length": 0
+        }),
+        json!({
+            "model_name": "m1", "provider": "p1", "upstream_model": "u1",
+            "upstream_format": "openai_chat", "reasoning_efforts": ["low", " "]
+        }),
+    ] {
+        let (status, _) = post_json_as(&app, "/admin/v1/deployments", &cookie, bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    // Create with metadata + max_concurrency; efforts normalize and deduplicate.
+    let (status, created) = post_json_as(
+        &app,
+        "/admin/v1/deployments",
+        &cookie,
+        json!({
+            "model_name": "edge-chat",
+            "provider": "edge",
+            "upstream_model": "edge-v1",
+            "upstream_format": "openai_chat",
+            "context_length": 131072,
+            "max_completion_tokens": 8192,
+            "reasoning_efforts": [" low ", "high", "low"],
+            "vision": true,
+            "max_concurrency": 1
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let dep_id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["context_length"], 131072);
+    assert_eq!(created["max_completion_tokens"], 8192);
+    assert_eq!(created["reasoning_efforts"], json!(["low", "high"]));
+    assert_eq!(created["vision"], true);
+    assert_eq!(created["max_concurrency"], 1);
+
+    // Hot-reloaded router sees max_concurrency immediately.
+    let decision = router
+        .resolve(&yb_core::RouteRequest {
+            requested_model: "edge-chat".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(decision.candidates[0].max_concurrency, Some(1));
+
+    // PATCH updates only named fields, clears with null, and hot-reloads.
+    let patch_dep = |id: &str, body: Value| {
+        Request::builder()
+            .method("PATCH")
+            .uri(format!("/admin/v1/deployments/{id}"))
+            .header("cookie", &cookie)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    };
+
+    let resp = app
+        .clone()
+        .oneshot(patch_dep(
+            &dep_id,
+            json!({
+                "max_completion_tokens": null,
+                "reasoning_efforts": ["medium", "high"],
+                "max_concurrency": 3
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let patched: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(patched["context_length"], 131072, "omitted field preserved");
+    assert!(
+        patched.get("max_completion_tokens").is_none(),
+        "null clears field"
+    );
+    assert_eq!(patched["reasoning_efforts"], json!(["medium", "high"]));
+    assert_eq!(patched["vision"], true, "omitted vision preserved");
+    assert_eq!(patched["max_concurrency"], 3);
+
+    // Discovery and router both reflect the patched values immediately.
+    let (status, model) = get_as(&app, "/v1/models/edge-chat", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(model["context_length"], 131072);
+    assert!(model.get("max_completion_tokens").is_none());
+    assert_eq!(model["reasoning_efforts"], json!(["medium", "high"]));
+
+    let decision = router
+        .resolve(&yb_core::RouteRequest {
+            requested_model: "edge-chat".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(decision.candidates[0].max_concurrency, Some(3));
+
+    // Invalid PATCH values are refused; missing id returns 404.
+    let resp = app
+        .clone()
+        .oneshot(patch_dep(&dep_id, json!({"max_concurrency": 0})))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let resp = app
+        .oneshot(patch_dep("missing-id", json!({"max_concurrency": 2})))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }

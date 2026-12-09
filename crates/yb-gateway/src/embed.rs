@@ -12,14 +12,18 @@
 //! `surface = "openai_embed" | …`, model, provider, status) and is exported as
 //! a per-turn OTLP event + span with full-cardinality attributes.
 
-use yb_core::{EmbedFormat, Error, Result, RouteRequest, UpstreamFormat};
+use tokio::sync::OwnedSemaphorePermit;
+use yb_core::{Deployment, EmbedFormat, Error, Result, RouteRequest, Timestamp, UpstreamFormat};
 use yb_providers::{
     build_embed_url, embed_auth_headers, is_model_not_found, is_retryable, ResponseBody,
     UpstreamRequest,
 };
 use yb_wire::{EmbedEmitOptions, EmbedPart, EmbedRequest, Usage};
 
-use crate::service::{read_body_message, Gateway, GatewayResponse, RequestCtx};
+use crate::service::{
+    combine_wait_ms, read_body_message, waited_ms, DispatchOutcome, Gateway, GatewayResponse,
+    RequestCtx, TurnGuard,
+};
 use crate::wire;
 
 impl Gateway {
@@ -59,10 +63,11 @@ impl Gateway {
         }
 
         let mut last_err: Option<Error> = None;
+        let mut busy: Vec<(Deployment, EmbedFormat)> = Vec::new();
         let mut saw_chat_only = true;
 
-        // 3. Dispatch with fallback — buffered, and always retry-safe (nothing
-        //    commits until a 2xx body is in hand).
+        // 3. Dispatch with fallback — Pass 1 tries deployments with a free slot
+        //    (spilling over when busy); Pass 2 waits on busy deployments.
         for deployment in candidates {
             // Embedding requests only dispatch to embedding-format deployments.
             let upstream_fmt = match deployment.upstream_format {
@@ -70,121 +75,61 @@ impl Gateway {
                 UpstreamFormat::Chat(_) | UpstreamFormat::Media(_) => continue,
             };
             saw_chat_only = false;
-
-            let opts = EmbedEmitOptions::new(deployment.upstream_model.clone());
-            let (up_body, mut headers) = match wire::emit_embed_request(upstream_fmt, &req, &opts) {
-                Ok(v) => v,
-                Err(e) => {
-                    guard.fail(e.http_status()).await;
-                    return Err(e);
-                }
-            };
-            let api_key = deployment.api_key.clone().unwrap_or_default();
-            headers.extend(embed_auth_headers(upstream_fmt, &api_key));
-            yb_providers::append_headers(
-                &mut headers,
-                self.extra_headers(&deployment.extra, &deployment.model_name),
-            );
-            let url = build_embed_url(
-                upstream_fmt,
-                deployment.api_base.as_deref(),
-                &deployment.upstream_model,
-            );
-
-            let ureq = UpstreamRequest {
-                url,
-                method: Default::default(),
-                headers,
-                body: up_body,
-                stream: false,
-            };
-            // A pooled connection the upstream closed as it was reused is
-            // lost as the request is sent; an embedding changes nothing
-            // upstream, so the same deployment is asked once more before the
-            // next candidate. A failed connect or a timeout is not retried.
-            let resp = match self.client.send(ureq.clone()).await {
-                Ok(r) => r,
-                Err(Error::ConnectionLost(_)) => match self.client.send(ureq).await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        last_err = Some(e);
-                        continue;
-                    }
-                },
-                Err(e) => {
-                    last_err = Some(e);
+            let permit = match self.concurrency.try_acquire(&deployment) {
+                Ok(permit) => permit,
+                Err(()) => {
+                    busy.push((deployment, upstream_fmt));
                     continue;
                 }
             };
-
-            let status = resp.status;
-            if !(200..300).contains(&status) {
-                let message = read_body_message(resp.body).await;
-                if is_retryable(status) || is_model_not_found(status) {
-                    last_err = Some(Error::Upstream {
-                        provider: deployment.provider.clone(),
-                        status,
-                        message,
-                    });
-                    continue;
-                }
-                // Non-retryable: committed error turn.
-                guard.disarm();
-                let rctx = self.record_ctx(
+            match self
+                .dispatch_embed(
+                    deployment,
+                    upstream_fmt,
+                    surface,
+                    body,
+                    &req,
                     &ctx,
-                    surface.as_str(),
-                    &req.model,
-                    &deployment,
-                    body.to_vec(),
                     started,
                     created_at,
-                );
-                rctx.finish(Usage::default(), status, true, Vec::new(), 0)
-                    .await;
-                return Err(Error::Upstream {
-                    provider: deployment.provider.clone(),
-                    status,
-                    message,
-                });
+                    permit,
+                    None,
+                    &mut guard,
+                )
+                .await
+            {
+                DispatchOutcome::Finished(res) => return res,
+                DispatchOutcome::Retry(err) => last_err = Some(err),
             }
+        }
 
-            // 4. Success: buffer (a mock may still hand back a stream), parse,
-            //    re-emit on the client surface, and record.
-            let bytes = match resp.body {
-                ResponseBody::Full(b) => b,
-                ResponseBody::Stream(_) => {
-                    // stream:false upstream requests are buffered by the HTTP
-                    // client; a streamed body here can only come from a mock.
-                    read_body_message(resp.body).await.into_bytes()
-                }
-            };
-            let parsed = wire::parse_embed_response(upstream_fmt, &bytes)?;
-            let client_body = wire::emit_embed_response(surface, &parsed, &req)?;
-
-            guard.disarm();
-            let rctx = self.record_ctx(
-                &ctx,
-                surface.as_str(),
-                &req.model,
-                &deployment,
-                body.to_vec(),
-                started,
-                created_at,
-            );
-            let usage = Usage {
-                input_tokens: parsed.usage.input_tokens,
-                ..Default::default()
-            };
-            // The reqlog captures the normalized IR response, like chat does.
-            let ir_json = serde_json::to_vec(&parsed).unwrap_or_default();
-            let n = client_body.len() as i64;
-            rctx.finish(usage, status, false, ir_json, n).await;
-
-            return Ok(GatewayResponse::Full {
-                status,
-                headers: vec![("content-type".to_string(), "application/json".to_string())],
-                body: client_body,
-            });
+        while !busy.is_empty() {
+            let wait_start = std::time::Instant::now();
+            let (idx, permit) = self
+                .concurrency
+                .acquire_any(busy.iter().map(|(d, _)| d))
+                .await;
+            let (deployment, upstream_fmt) = busy.remove(idx);
+            let queued_ms = Some(wait_start.elapsed().as_millis() as i64);
+            match self
+                .dispatch_embed(
+                    deployment,
+                    upstream_fmt,
+                    surface,
+                    body,
+                    &req,
+                    &ctx,
+                    started,
+                    created_at,
+                    permit,
+                    queued_ms,
+                    &mut guard,
+                )
+                .await
+            {
+                DispatchOutcome::Finished(res) => return res,
+                DispatchOutcome::Retry(err) => last_err = Some(err),
+            }
         }
 
         // All candidates exhausted without a committed response.
@@ -198,6 +143,147 @@ impl Gateway {
         };
         guard.fail(e.http_status()).await;
         Err(e)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_embed(
+        &self,
+        deployment: Deployment,
+        upstream_fmt: EmbedFormat,
+        surface: EmbedFormat,
+        body: &[u8],
+        req: &EmbedRequest,
+        ctx: &RequestCtx,
+        started: std::time::Instant,
+        created_at: Timestamp,
+        permit: Option<OwnedSemaphorePermit>,
+        queued_ms: Option<i64>,
+        guard: &mut TurnGuard,
+    ) -> DispatchOutcome {
+        let opts = EmbedEmitOptions::new(deployment.upstream_model.clone());
+        let (up_body, mut headers) = match wire::emit_embed_request(upstream_fmt, req, &opts) {
+            Ok(v) => v,
+            Err(e) => {
+                drop(permit);
+                guard.fail(e.http_status()).await;
+                return DispatchOutcome::Finished(Err(e));
+            }
+        };
+        let api_key = deployment.api_key.clone().unwrap_or_default();
+        headers.extend(embed_auth_headers(upstream_fmt, &api_key));
+        yb_providers::append_headers(
+            &mut headers,
+            self.extra_headers(&deployment.extra, &deployment.model_name),
+        );
+        let url = build_embed_url(
+            upstream_fmt,
+            deployment.api_base.as_deref(),
+            &deployment.upstream_model,
+        );
+
+        let ureq = UpstreamRequest {
+            url,
+            method: Default::default(),
+            headers,
+            body: up_body,
+            stream: false,
+        };
+        // A pooled connection the upstream closed as it was reused is
+        // lost as the request is sent; an embedding changes nothing
+        // upstream, so the same deployment is asked once more before the
+        // next candidate. A failed connect or a timeout is not retried.
+        let resp = match self.client.send(ureq.clone()).await {
+            Ok(r) => r,
+            Err(Error::ConnectionLost(_)) => match self.client.send(ureq).await {
+                Ok(r) => r,
+                Err(e) => {
+                    drop(permit);
+                    return DispatchOutcome::Retry(e);
+                }
+            },
+            Err(e) => {
+                drop(permit);
+                return DispatchOutcome::Retry(e);
+            }
+        };
+
+        let status = resp.status;
+        if !(200..300).contains(&status) {
+            let message = read_body_message(resp.body).await;
+            drop(permit);
+            if is_retryable(status) || is_model_not_found(status) {
+                return DispatchOutcome::Retry(Error::Upstream {
+                    provider: deployment.provider.clone(),
+                    status,
+                    message,
+                });
+            }
+            // Non-retryable: committed error turn.
+            guard.disarm();
+            let mut rctx = self.record_ctx(
+                ctx,
+                surface.as_str(),
+                &req.model,
+                &deployment,
+                body.to_vec(),
+                started,
+                created_at,
+            );
+            rctx.waited_ms = combine_wait_ms(queued_ms, waited_ms(&resp.headers));
+            rctx.finish(Usage::default(), status, true, Vec::new(), 0)
+                .await;
+            return DispatchOutcome::Finished(Err(Error::Upstream {
+                provider: deployment.provider.clone(),
+                status,
+                message,
+            }));
+        }
+
+        // 4. Success: buffer (a mock may still hand back a stream), parse,
+        //    re-emit on the client surface, and record.
+        let bytes = match resp.body {
+            ResponseBody::Full(b) => b,
+            ResponseBody::Stream(_) => {
+                // stream:false upstream requests are buffered by the HTTP
+                // client; a streamed body here can only come from a mock.
+                read_body_message(resp.body).await.into_bytes()
+            }
+        };
+        drop(permit);
+        let parsed = match wire::parse_embed_response(upstream_fmt, &bytes) {
+            Ok(p) => p,
+            Err(e) => return DispatchOutcome::Finished(Err(e)),
+        };
+        let client_body = match wire::emit_embed_response(surface, &parsed, req) {
+            Ok(b) => b,
+            Err(e) => return DispatchOutcome::Finished(Err(e)),
+        };
+
+        guard.disarm();
+        let mut rctx = self.record_ctx(
+            ctx,
+            surface.as_str(),
+            &req.model,
+            &deployment,
+            body.to_vec(),
+            started,
+            created_at,
+        );
+        rctx.waited_ms = combine_wait_ms(queued_ms, waited_ms(&resp.headers));
+        let usage = Usage {
+            input_tokens: parsed.usage.input_tokens,
+            ..Default::default()
+        };
+        // The reqlog captures the normalized IR response, like chat does.
+        let ir_json = serde_json::to_vec(&parsed).unwrap_or_default();
+        let n = client_body.len() as i64;
+        rctx.finish(usage, status, false, ir_json, n).await;
+
+        DispatchOutcome::Finished(Ok(GatewayResponse::Full {
+            status,
+            headers: vec![("content-type".to_string(), "application/json".to_string())],
+            body: client_body,
+        }))
     }
 }
 

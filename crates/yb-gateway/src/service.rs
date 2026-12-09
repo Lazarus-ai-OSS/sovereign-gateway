@@ -22,6 +22,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use futures::{stream, StreamExt};
+use tokio::sync::OwnedSemaphorePermit;
 
 use yb_core::catalog::{builtin_price, ModelPrice};
 use yb_core::config::CloudflareAccessConfig;
@@ -37,7 +38,16 @@ use yb_providers::{
 };
 use yb_wire::{ChatRequest, ContentBlock, EmitOptions, StreamEvent, Usage};
 
+use crate::concurrency::DeploymentConcurrency;
 use crate::wire;
+
+/// Result of attempting to dispatch a request to one candidate deployment.
+pub(crate) enum DispatchOutcome {
+    /// Committed response or non-retryable failure — stop failover and return.
+    Finished(Result<GatewayResponse>),
+    /// Transport or retryable upstream failure — move on to the next candidate.
+    Retry(Error),
+}
 
 /// Records turns that never reach a committed upstream response, so failed and
 /// abandoned dispatches still show up in telemetry/observability:
@@ -253,6 +263,8 @@ pub struct Gateway {
     pub(crate) responses: Arc<crate::qe::ResponseStore>,
     /// Responses relayed to providers that keep them: where each lives.
     pub(crate) relayed: Arc<crate::qe::RelayedResponses>,
+    /// Per-deployment in-flight concurrency gates (`max_concurrency`).
+    pub(crate) concurrency: Arc<DeploymentConcurrency>,
 }
 
 impl Gateway {
@@ -284,6 +296,7 @@ impl Gateway {
             cf_access: None,
             responses: Arc::new(crate::qe::ResponseStore::default()),
             relayed: Arc::new(crate::qe::RelayedResponses::default()),
+            concurrency: Arc::new(DeploymentConcurrency::default()),
         }
     }
 
@@ -452,14 +465,14 @@ impl Gateway {
             return Err(e);
         }
 
-        let stream_requested = chat.stream;
         let mut last_err: Option<Error> = None;
+        let mut busy: Vec<(Deployment, WireFormat)> = Vec::new();
         let mut saw_embed_only = true;
 
-        // 3. Dispatch with fallback. We ALWAYS call the upstream in streaming
-        //    mode, regardless of what the client asked for: it lets us fail over
-        //    while buffering, and gives one uniform path that the translator can
-        //    either stream through or aggregate into a single response body.
+        // 3. Dispatch with fallback.
+        //    Pass 1 tries deployments that have a free concurrency slot (or no
+        //    limit) without blocking, so a busy replica spills over to another
+        //    eligible deployment instead of queuing behind itself.
         for deployment in candidates {
             // Chat requests only dispatch to chat-format deployments; embedding
             // deployments are a different universe (see Gateway::handle_embed).
@@ -468,286 +481,63 @@ impl Gateway {
                 yb_core::UpstreamFormat::Embed(_) | yb_core::UpstreamFormat::Media(_) => continue,
             };
             saw_embed_only = false;
-            // The client's own shape, when this deployment's provider serves
-            // it: relayed as the client sent it (model id and credentials
-            // aside) and answered as the provider answered. Otherwise the
-            // request is translated to the deployment's upstream format.
-            let native = deployment
-                .native_base(surface)
-                .map(|b| b.map(str::to_string));
-            let relay = native.is_some();
-            let (wire_fmt, base) = match native {
-                Some(base) => (surface, base),
-                None => (upstream_fmt, deployment.api_base.clone()),
+            let permit = match self.concurrency.try_acquire(&deployment) {
+                Ok(permit) => permit,
+                Err(()) => {
+                    busy.push((deployment, upstream_fmt));
+                    continue;
+                }
             };
-            // A relay keeps the client's stream choice, so a buffered answer
-            // is the provider's own body. A translation always streams: it
-            // lets one path either stream through or aggregate.
-            let up_stream = if relay { stream_requested } else { true };
-            // A relayed Chat stream asks for usage on the client's behalf
-            // (to meter the turn) and drops the usage chunk again.
-            let drop_usage = relay
-                && surface == WireFormat::OpenaiChat
-                && stream_requested
-                && !chat.include_usage;
-            // A QE provider's Chat surface is QE's own request form: a shape
-            // it does not serve natively is translated with QE's rules, not
-            // through the IR (see crate::qe).
-            let qe_reply = if !relay
-                && upstream_fmt == WireFormat::OpenaiChat
-                && crate::qe::is_qe(&deployment.extra)
-                && matches!(surface, WireFormat::Anthropic | WireFormat::OpenaiResponses)
-            {
-                match crate::qe::translate(
+            match self
+                .dispatch_chat(
+                    deployment,
+                    upstream_fmt,
                     surface,
                     body,
-                    &deployment.upstream_model,
-                    &deployment.extra,
-                    &self.responses,
-                    ctx.user_id.as_deref(),
-                ) {
-                    Ok(t) => Some(t),
-                    Err(e) => {
-                        guard.fail(e.http_status()).await;
-                        return Err(e);
-                    }
-                }
-            } else {
-                None
-            };
-            let up_stream = match &qe_reply {
-                Some((_, stream, _)) => *stream,
-                None => up_stream,
-            };
-            let emitted = if let Some((bytes, _, _)) = &qe_reply {
-                Ok((
-                    bytes.clone(),
-                    vec![("content-type".to_string(), "application/json".to_string())],
-                ))
-            } else if relay {
-                crate::relay::relay_body(surface, body, &deployment.upstream_model, drop_usage).map(
-                    |b| {
-                        (
-                            b,
-                            vec![("content-type".to_string(), "application/json".to_string())],
-                        )
-                    },
-                )
-            } else {
-                let opts = EmitOptions {
-                    target_model: deployment.upstream_model.clone(),
-                    force_reasoning_effort: None,
-                    stream: true,
-                };
-                wire::emit_request(upstream_fmt, &chat, &opts)
-            };
-            let (up_body, mut headers) = match emitted {
-                Ok(v) => v,
-                Err(e) => {
-                    guard.fail(e.http_status()).await;
-                    return Err(e);
-                }
-            };
-            // The upstream credential is the deployment's literal `api_key`.
-            let api_key = deployment.api_key.clone().unwrap_or_default();
-            headers.extend(auth_headers(wire_fmt, &api_key));
-            append_headers(
-                &mut headers,
-                self.extra_headers(&deployment.extra, &deployment.model_name),
-            );
-            let url = build_url(
-                wire_fmt,
-                base.as_deref(),
-                &deployment.upstream_model,
-                up_stream,
-            );
-
-            // A relayed Responses answer stays with its provider: note where,
-            // for the lookups of its id and for turns that continue it.
-            let register: Option<Register> = (relay && surface == WireFormat::OpenaiResponses)
-                .then(|| {
-                    let relayed = self.relayed.clone();
-                    let entry = crate::qe::Relayed {
-                        url: build_url(
-                            WireFormat::OpenaiResponses,
-                            base.as_deref(),
-                            &deployment.upstream_model,
-                            false,
-                        ),
-                        headers: headers
-                            .iter()
-                            .filter(|(k, _)| !k.eq_ignore_ascii_case("content-type"))
-                            .cloned()
-                            .collect(),
-                        owner: ctx.user_id.clone(),
-                        provider_id: deployment.provider_id.clone(),
-                        model_id: deployment.model_id.clone(),
-                    };
-                    Arc::new(move |id: &str| relayed.insert(id, entry.clone())) as Register
-                });
-            let ureq = UpstreamRequest {
-                url,
-                method: Default::default(),
-                headers,
-                body: up_body,
-                stream: up_stream,
-            };
-
-            // A pooled connection the upstream closed as it was reused is lost
-            // while sending the request (before any response bytes commit), so
-            // retry the same deployment once on a fresh connection before moving
-            // to the next candidate. Failed connects and timeouts are not retried.
-            let resp = match self.client.send(ureq.clone()).await {
-                Ok(r) => r,
-                Err(Error::ConnectionLost(_)) => match self.client.send(ureq).await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        last_err = Some(e);
-                        continue;
-                    }
-                },
-                // Transport-level failure: try the next candidate.
-                Err(e) => {
-                    last_err = Some(e);
-                    continue;
-                }
-            };
-
-            let status = resp.status;
-            if !(200..300).contains(&status) {
-                // Read the upstream error body (draining the stream if the error
-                // came back as SSE) so the real provider message is surfaced.
-                let message = read_body_message(resp.body).await;
-                if is_retryable(status) || is_model_not_found(status) {
-                    last_err = Some(Error::Upstream {
-                        provider: deployment.provider.clone(),
-                        status,
-                        message,
-                    });
-                    continue;
-                }
-                // Non-retryable upstream error: committed. Record an error turn
-                // and surface it.
-                guard.disarm();
-                let rctx = self.record_ctx(
+                    &chat,
                     &ctx,
-                    surface.as_str(),
-                    &chat.model,
-                    &deployment,
-                    body.to_vec(),
                     started,
                     created_at,
-                );
-                rctx.finish(Usage::default(), status, true, Vec::new(), 0)
-                    .await;
-                return Err(Error::Upstream {
-                    provider: deployment.provider.clone(),
-                    status,
-                    message,
-                });
+                    permit,
+                    None,
+                    &mut guard,
+                )
+                .await
+            {
+                DispatchOutcome::Finished(res) => return res,
+                DispatchOutcome::Retry(err) => last_err = Some(err),
             }
+        }
 
-            // 4 + 5. Success. The upstream was always asked to stream, so it
-            //    normally hands back a `Stream`; a `Full` body means the provider
-            //    ignored streaming (or it's a mock). Either way we adapt to what
-            //    the *client* requested:
-            //      client non-stream + upstream stream  → aggregate → one body
-            //      client non-stream + upstream full    → re-encode body
-            //      client stream     + upstream stream  → translate SSE through
-            //      client stream     + upstream full    → expand body → one SSE
-            guard.disarm();
-            let mut rctx = self.record_ctx(
-                &ctx,
-                surface.as_str(),
-                &chat.model,
-                &deployment,
-                body.to_vec(),
-                started,
-                created_at,
-            );
-            rctx.waited_ms = waited_ms(&resp.headers);
-            // The Responses response object echoes the request's prompt-cache
-            // fields; when the upstream doesn't echo them, fill from the request.
-            let cache_echo = (
-                chat.prompt_cache_key.clone(),
-                chat.prompt_cache_retention.clone(),
-            );
-            let upstream_fmt = wire_fmt;
-            if let Some((_, client_stream, reply)) = qe_reply {
-                return self
-                    .qe_answer(
-                        resp,
-                        client_stream,
-                        reply,
-                        &deployment.upstream_model,
-                        rctx,
-                        status,
-                    )
-                    .await;
+        //    Pass 2 waits for whichever concurrency-capped deployment frees a
+        //    slot first.
+        while !busy.is_empty() {
+            let wait_start = Instant::now();
+            let (idx, permit) = self
+                .concurrency
+                .acquire_any(busy.iter().map(|(d, _)| d))
+                .await;
+            let (deployment, upstream_fmt) = busy.remove(idx);
+            let queued_ms = Some(wait_start.elapsed().as_millis() as i64);
+            match self
+                .dispatch_chat(
+                    deployment,
+                    upstream_fmt,
+                    surface,
+                    body,
+                    &chat,
+                    &ctx,
+                    started,
+                    created_at,
+                    permit,
+                    queued_ms,
+                    &mut guard,
+                )
+                .await
+            {
+                DispatchOutcome::Finished(res) => return res,
+                DispatchOutcome::Retry(err) => last_err = Some(err),
             }
-            return match (stream_requested, resp.body) {
-                (false, ResponseBody::Full(bytes)) if relay => {
-                    if let Some(reg) = &register {
-                        if let Some(id) = serde_json::from_slice::<serde_json::Value>(&bytes)
-                            .ok()
-                            .and_then(|v| v.get("id")?.as_str().map(str::to_string))
-                        {
-                            reg(&id);
-                        }
-                    }
-                    relay_full(bytes, surface, resp.headers, rctx, status).await
-                }
-                (true, ResponseBody::Stream(up)) if relay => {
-                    let stream = translate_stream(
-                        up,
-                        upstream_fmt,
-                        surface,
-                        rctx,
-                        status,
-                        (None, None),
-                        true,
-                        Some(Relay {
-                            drop_usage,
-                            register: register.clone(),
-                        }),
-                    );
-                    Ok(GatewayResponse::Stream {
-                        status,
-                        headers: sse_headers(),
-                        stream,
-                    })
-                }
-                (false, ResponseBody::Stream(up)) => {
-                    aggregate_stream(up, upstream_fmt, surface, rctx, status, cache_echo).await
-                }
-                (false, ResponseBody::Full(bytes)) => {
-                    let mut resp = wire::parse_response(upstream_fmt, &bytes)?;
-                    apply_cache_echo(&mut resp, cache_echo);
-                    emit_full(surface, resp, rctx, status).await
-                }
-                (true, ResponseBody::Stream(up)) => {
-                    let stream = translate_stream(
-                        up,
-                        upstream_fmt,
-                        surface,
-                        rctx,
-                        status,
-                        cache_echo,
-                        chat.include_usage,
-                        None,
-                    );
-                    Ok(GatewayResponse::Stream {
-                        status,
-                        headers: sse_headers(),
-                        stream,
-                    })
-                }
-                (true, ResponseBody::Full(bytes)) => {
-                    let mut resp = wire::parse_response(upstream_fmt, &bytes)?;
-                    apply_cache_echo(&mut resp, cache_echo);
-                    full_to_stream(resp, surface, rctx, status).await
-                }
-            };
         }
 
         // All candidates exhausted without a committed response.
@@ -761,6 +551,314 @@ impl Gateway {
         };
         guard.fail(e.http_status()).await;
         Err(e)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_chat(
+        &self,
+        deployment: Deployment,
+        upstream_fmt: WireFormat,
+        surface: WireFormat,
+        body: &[u8],
+        chat: &ChatRequest,
+        ctx: &RequestCtx,
+        started: Instant,
+        created_at: Timestamp,
+        permit: Option<OwnedSemaphorePermit>,
+        queued_ms: Option<i64>,
+        guard: &mut TurnGuard,
+    ) -> DispatchOutcome {
+        let stream_requested = chat.stream;
+        // The client's own shape, when this deployment's provider serves
+        // it: relayed as the client sent it (model id and credentials
+        // aside) and answered as the provider answered. Otherwise the
+        // request is translated to the deployment's upstream format.
+        let native = deployment
+            .native_base(surface)
+            .map(|b| b.map(str::to_string));
+        let relay = native.is_some();
+        let (wire_fmt, base) = match native {
+            Some(base) => (surface, base),
+            None => (upstream_fmt, deployment.api_base.clone()),
+        };
+        // A relay keeps the client's stream choice, so a buffered answer
+        // is the provider's own body. A translation always streams: it
+        // lets one path either stream through or aggregate.
+        let up_stream = if relay { stream_requested } else { true };
+        // A relayed Chat stream asks for usage on the client's behalf
+        // (to meter the turn) and drops the usage chunk again.
+        let drop_usage =
+            relay && surface == WireFormat::OpenaiChat && stream_requested && !chat.include_usage;
+        // A QE provider's Chat surface is QE's own request form: a shape
+        // it does not serve natively is translated with QE's rules, not
+        // through the IR (see crate::qe).
+        let qe_reply = if !relay
+            && upstream_fmt == WireFormat::OpenaiChat
+            && crate::qe::is_qe(&deployment.extra)
+            && matches!(surface, WireFormat::Anthropic | WireFormat::OpenaiResponses)
+        {
+            match crate::qe::translate(
+                surface,
+                body,
+                &deployment.upstream_model,
+                &deployment.extra,
+                &self.responses,
+                ctx.user_id.as_deref(),
+            ) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    drop(permit);
+                    guard.fail(e.http_status()).await;
+                    return DispatchOutcome::Finished(Err(e));
+                }
+            }
+        } else {
+            None
+        };
+        let up_stream = match &qe_reply {
+            Some((_, stream, _)) => *stream,
+            None => up_stream,
+        };
+        let emitted = if let Some((bytes, _, _)) = &qe_reply {
+            Ok((
+                bytes.clone(),
+                vec![("content-type".to_string(), "application/json".to_string())],
+            ))
+        } else if relay {
+            crate::relay::relay_body(surface, body, &deployment.upstream_model, drop_usage).map(
+                |b| {
+                    (
+                        b,
+                        vec![("content-type".to_string(), "application/json".to_string())],
+                    )
+                },
+            )
+        } else {
+            let opts = EmitOptions {
+                target_model: deployment.upstream_model.clone(),
+                force_reasoning_effort: None,
+                stream: true,
+            };
+            wire::emit_request(upstream_fmt, chat, &opts)
+        };
+        let (up_body, mut headers) = match emitted {
+            Ok(v) => v,
+            Err(e) => {
+                drop(permit);
+                guard.fail(e.http_status()).await;
+                return DispatchOutcome::Finished(Err(e));
+            }
+        };
+        // The upstream credential is the deployment's literal `api_key`.
+        let api_key = deployment.api_key.clone().unwrap_or_default();
+        headers.extend(auth_headers(wire_fmt, &api_key));
+        append_headers(
+            &mut headers,
+            self.extra_headers(&deployment.extra, &deployment.model_name),
+        );
+        let url = build_url(
+            wire_fmt,
+            base.as_deref(),
+            &deployment.upstream_model,
+            up_stream,
+        );
+
+        // A relayed Responses answer stays with its provider: note where,
+        // for the lookups of its id and for turns that continue it.
+        let register: Option<Register> =
+            (relay && surface == WireFormat::OpenaiResponses).then(|| {
+                let relayed = self.relayed.clone();
+                let entry = crate::qe::Relayed {
+                    url: build_url(
+                        WireFormat::OpenaiResponses,
+                        base.as_deref(),
+                        &deployment.upstream_model,
+                        false,
+                    ),
+                    headers: headers
+                        .iter()
+                        .filter(|(k, _)| !k.eq_ignore_ascii_case("content-type"))
+                        .cloned()
+                        .collect(),
+                    owner: ctx.user_id.clone(),
+                    provider_id: deployment.provider_id.clone(),
+                    model_id: deployment.model_id.clone(),
+                };
+                Arc::new(move |id: &str| relayed.insert(id, entry.clone())) as Register
+            });
+        let ureq = UpstreamRequest {
+            url,
+            method: Default::default(),
+            headers,
+            body: up_body,
+            stream: up_stream,
+        };
+
+        // A pooled connection the upstream closed as it was reused is lost
+        // while sending the request (before any response bytes commit), so
+        // retry the same deployment once on a fresh connection before moving
+        // to the next candidate. Failed connects and timeouts are not retried.
+        let resp = match self.client.send(ureq.clone()).await {
+            Ok(r) => r,
+            Err(Error::ConnectionLost(_)) => match self.client.send(ureq).await {
+                Ok(r) => r,
+                Err(e) => {
+                    drop(permit);
+                    return DispatchOutcome::Retry(e);
+                }
+            },
+            // Transport-level failure: try the next candidate.
+            Err(e) => {
+                drop(permit);
+                return DispatchOutcome::Retry(e);
+            }
+        };
+
+        let status = resp.status;
+        if !(200..300).contains(&status) {
+            // Read the upstream error body (draining the stream if the error
+            // came back as SSE) so the real provider message is surfaced.
+            let message = read_body_message(resp.body).await;
+            drop(permit);
+            if is_retryable(status) || is_model_not_found(status) {
+                return DispatchOutcome::Retry(Error::Upstream {
+                    provider: deployment.provider.clone(),
+                    status,
+                    message,
+                });
+            }
+            // Non-retryable upstream error: committed. Record an error turn
+            // and surface it.
+            guard.disarm();
+            let mut rctx = self.record_ctx(
+                ctx,
+                surface.as_str(),
+                &chat.model,
+                &deployment,
+                body.to_vec(),
+                started,
+                created_at,
+            );
+            rctx.waited_ms = combine_wait_ms(queued_ms, waited_ms(&resp.headers));
+            rctx.finish(Usage::default(), status, true, Vec::new(), 0)
+                .await;
+            return DispatchOutcome::Finished(Err(Error::Upstream {
+                provider: deployment.provider.clone(),
+                status,
+                message,
+            }));
+        }
+
+        // 4 + 5. Success. The upstream was always asked to stream, so it
+        //    normally hands back a `Stream`; a `Full` body means the provider
+        //    ignored streaming (or it's a mock). Either way we adapt to what
+        //    the *client* requested:
+        //      client non-stream + upstream stream  → aggregate → one body
+        //      client non-stream + upstream full    → re-encode body
+        //      client stream     + upstream stream  → translate SSE through
+        //      client stream     + upstream full    → expand body → one SSE
+        guard.disarm();
+        let mut rctx = self.record_ctx(
+            ctx,
+            surface.as_str(),
+            &chat.model,
+            &deployment,
+            body.to_vec(),
+            started,
+            created_at,
+        );
+        rctx.set_slot_permit(permit);
+        rctx.waited_ms = combine_wait_ms(queued_ms, waited_ms(&resp.headers));
+        // The Responses response object echoes the request's prompt-cache
+        // fields; when the upstream doesn't echo them, fill from the request.
+        let cache_echo = (
+            chat.prompt_cache_key.clone(),
+            chat.prompt_cache_retention.clone(),
+        );
+        let upstream_fmt = wire_fmt;
+        if let Some((_, client_stream, reply)) = qe_reply {
+            return DispatchOutcome::Finished(
+                self.qe_answer(
+                    resp,
+                    client_stream,
+                    reply,
+                    &deployment.upstream_model,
+                    rctx,
+                    status,
+                )
+                .await,
+            );
+        }
+        let outcome = match (stream_requested, resp.body) {
+            (false, ResponseBody::Full(bytes)) if relay => {
+                if let Some(reg) = &register {
+                    if let Some(id) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                        .ok()
+                        .and_then(|v| v.get("id")?.as_str().map(str::to_string))
+                    {
+                        reg(&id);
+                    }
+                }
+                relay_full(bytes, surface, resp.headers, rctx, status).await
+            }
+            (true, ResponseBody::Stream(up)) if relay => {
+                let stream = translate_stream(
+                    up,
+                    upstream_fmt,
+                    surface,
+                    rctx,
+                    status,
+                    (None, None),
+                    true,
+                    Some(Relay {
+                        drop_usage,
+                        register: register.clone(),
+                    }),
+                );
+                Ok(GatewayResponse::Stream {
+                    status,
+                    headers: sse_headers(),
+                    stream,
+                })
+            }
+            (false, ResponseBody::Stream(up)) => {
+                aggregate_stream(up, upstream_fmt, surface, rctx, status, cache_echo).await
+            }
+            (false, ResponseBody::Full(bytes)) => {
+                match wire::parse_response(upstream_fmt, &bytes) {
+                    Ok(mut resp) => {
+                        apply_cache_echo(&mut resp, cache_echo);
+                        emit_full(surface, resp, rctx, status).await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            (true, ResponseBody::Stream(up)) => {
+                let stream = translate_stream(
+                    up,
+                    upstream_fmt,
+                    surface,
+                    rctx,
+                    status,
+                    cache_echo,
+                    chat.include_usage,
+                    None,
+                );
+                Ok(GatewayResponse::Stream {
+                    status,
+                    headers: sse_headers(),
+                    stream,
+                })
+            }
+            (true, ResponseBody::Full(bytes)) => match wire::parse_response(upstream_fmt, &bytes) {
+                Ok(mut resp) => {
+                    apply_cache_echo(&mut resp, cache_echo);
+                    full_to_stream(resp, surface, rctx, status).await
+                }
+                Err(e) => Err(e),
+            },
+        };
+        DispatchOutcome::Finished(outcome)
     }
 
     /// Arm a [`TurnGuard`] for an attempted turn (chat or embed surface).
@@ -878,6 +976,7 @@ impl Gateway {
             tags: ctx.tags.clone(),
             reports_usage: true,
             waited_ms: None,
+            slot_permit: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 }
@@ -1138,18 +1237,32 @@ pub(crate) struct RecordCtx {
     /// How long the turn waited for a place in its engine, where what stands
     /// in front of the engine said.
     pub(crate) waited_ms: Option<i64>,
+    /// Per-deployment concurrency slot held for the upstream turn lifecycle.
+    /// Released as soon as the upstream stream finishes or the client drops.
+    slot_permit: Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>>,
 }
 
 /// The header the Sovereign host agent answers with: how long the request
 /// waited for a place in its engine, in milliseconds.
 const QUEUE_HEADER: &str = "x-queue-ms";
 
-fn waited_ms(headers: &[(String, String)]) -> Option<i64> {
+pub(crate) fn waited_ms(headers: &[(String, String)]) -> Option<i64> {
     headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(QUEUE_HEADER))
         .and_then(|(_, value)| value.trim().parse().ok())
         .filter(|ms: &i64| *ms >= 0)
+}
+
+/// Combine time waited in the gateway's concurrency queue with any queue wait
+/// reported by the upstream (`X-Queue-Ms`).
+pub(crate) fn combine_wait_ms(gateway_ms: Option<i64>, upstream_ms: Option<i64>) -> Option<i64> {
+    match (gateway_ms, upstream_ms) {
+        (Some(g), Some(u)) => Some(g.saturating_add(u)),
+        (Some(g), None) => Some(g),
+        (None, Some(u)) => Some(u),
+        (None, None) => None,
+    }
 }
 
 /// How fast a turn was served: its time to first token, the time its
@@ -1208,6 +1321,22 @@ fn speed(
 }
 
 impl RecordCtx {
+    /// Attach the deployment concurrency permit so it stays held until the
+    /// upstream turn completes or the client disconnects.
+    pub(crate) fn set_slot_permit(&self, permit: Option<OwnedSemaphorePermit>) {
+        if let Ok(mut guard) = self.slot_permit.lock() {
+            *guard = permit;
+        }
+    }
+
+    /// Release any held deployment concurrency permit immediately (before DB
+    /// telemetry writes or async teardown). Idempotent.
+    pub(crate) fn release_slot(&self) {
+        if let Ok(mut guard) = self.slot_permit.lock() {
+            let _ = guard.take();
+        }
+    }
+
     /// Notes that the turn's first token arrived (if it is the first).
     pub(crate) fn first_token(&self) {
         self.first_token.get_or_init(Instant::now);
@@ -1246,6 +1375,10 @@ impl RecordCtx {
         response_body: Vec<u8>,
         response_bytes: i64,
     ) {
+        // Free the upstream concurrency slot immediately — downstream DB
+        // telemetry writes should never keep the next queued turn waiting.
+        self.release_slot();
+
         let price = self
             .deployment
             .pricing
@@ -1570,6 +1703,7 @@ impl Drop for StreamState {
     /// (client closed request, per the nginx convention) via a spawned task,
     /// since `finish` is async and `Drop` is not.
     fn drop(&mut self) {
+        self.rctx.release_slot();
         if self.recorded {
             return;
         }

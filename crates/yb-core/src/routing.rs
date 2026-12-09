@@ -1,7 +1,7 @@
 //! Routing: the LiteLLM-style model→deployment contract (no ML).
 
 use crate::catalog::ModelPrice;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -263,6 +263,129 @@ impl Extra {
     }
 }
 
+/// Per-deployment model capabilities surfaced on `GET /v1/models` and
+/// `GET /v1/models/*id`, stored as a JSON object on the deployment row so
+/// future capability fields are additive without a schema migration.
+///
+/// Known keys:
+/// - `context_length` (u64) — maximum input/context window in tokens.
+/// - `max_completion_tokens` (u64) — maximum output tokens per turn.
+/// - `reasoning_efforts` (string array) — supported reasoning-effort levels
+///   (e.g. `["low", "medium", "high"]`), in declared order.
+/// - `vision` (bool) — per-deployment image-input override. When absent,
+///   falls back to the provider's `extra.vision`.
+///
+/// Any other key is preserved verbatim so a value written by a newer build
+/// survives a round-trip through an older one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeploymentCapabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_completion_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_efforts: Vec<String>,
+    /// Per-deployment image-input override. `None` inherits the provider's
+    /// `extra.vision`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision: Option<bool>,
+    /// Keys this build does not interpret, kept so they round-trip intact.
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+impl DeploymentCapabilities {
+    /// Whether no capability metadata is set — the common case, stored as `{}`.
+    pub fn is_empty(&self) -> bool {
+        self.context_length.is_none()
+            && self.max_completion_tokens.is_none()
+            && self.reasoning_efforts.is_empty()
+            && self.vision.is_none()
+            && self.rest.is_empty()
+    }
+
+    /// Overlay non-empty fields from `other` onto `self`, leaving omitted
+    /// fields untouched. Used by idempotent `gateway import` re-runs so adding
+    /// metadata in `models.toml` updates existing rows without blanking fields
+    /// omitted from the file.
+    pub fn merge_from(&mut self, other: &Self) {
+        if other.context_length.is_some() {
+            self.context_length = other.context_length;
+        }
+        if other.max_completion_tokens.is_some() {
+            self.max_completion_tokens = other.max_completion_tokens;
+        }
+        if !other.reasoning_efforts.is_empty() {
+            self.reasoning_efforts = other.reasoning_efforts.clone();
+        }
+        if other.vision.is_some() {
+            self.vision = other.vision;
+        }
+        for (k, v) in &other.rest {
+            self.rest.insert(k.clone(), v.clone());
+        }
+    }
+
+    /// Validate bounds and normalize `reasoning_efforts` (trim + dedup in
+    /// declared order).
+    pub fn validate_and_normalize(&mut self) -> Result<()> {
+        if self.context_length == Some(0) {
+            return Err(Error::BadRequest(
+                "context_length must be greater than 0".into(),
+            ));
+        }
+        if self.max_completion_tokens == Some(0) {
+            return Err(Error::BadRequest(
+                "max_completion_tokens must be greater than 0".into(),
+            ));
+        }
+        let mut normalized = Vec::with_capacity(self.reasoning_efforts.len());
+        for raw in &self.reasoning_efforts {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(Error::BadRequest(
+                    "reasoning_efforts entries must not be empty".into(),
+                ));
+            }
+            if trimmed.chars().count() > 64 {
+                return Err(Error::BadRequest(
+                    "reasoning_efforts entries must be 64 characters or fewer".into(),
+                ));
+            }
+            if trimmed.chars().any(|c| c.is_ascii_control()) {
+                return Err(Error::BadRequest(
+                    "reasoning_efforts entries must not contain control characters".into(),
+                ));
+            }
+            if !normalized
+                .iter()
+                .any(|existing: &String| existing == trimmed)
+            {
+                normalized.push(trimmed.to_string());
+            }
+        }
+        self.reasoning_efforts = normalized;
+        Ok(())
+    }
+}
+
+/// Validate an optional per-deployment concurrency ceiling. `Some(0)` is
+/// rejected because a zero ceiling would deadlock every request to the
+/// deployment.
+pub fn validate_max_concurrency(max_concurrency: Option<u32>) -> Result<Option<u32>> {
+    match max_concurrency {
+        Some(0) => Err(Error::BadRequest(
+            "max_concurrency must be greater than 0".into(),
+        )),
+        Some(n) if n > i32::MAX as u32 => Err(Error::BadRequest(format!(
+            "max_concurrency must be {} or fewer",
+            i32::MAX
+        ))),
+        other => Ok(other),
+    }
+}
+
 /// A public model: the entity a client names, an alias points at, and an access
 /// policy references.
 ///
@@ -346,6 +469,8 @@ pub struct NewDeployment {
     pub pricing: Option<ModelPrice>,
     pub health_check: HealthCheck,
     pub health_path: Option<String>,
+    pub capabilities: DeploymentCapabilities,
+    pub max_concurrency: Option<u32>,
 }
 
 /// One concrete upstream binding for a public model name.
@@ -385,6 +510,14 @@ pub struct Deployment {
     /// The provider's natively served chat shapes, joined at read time.
     #[serde(default)]
     pub shapes: Vec<ProviderShape>,
+    /// Per-deployment model capabilities (context window, output cap,
+    /// reasoning efforts, vision override).
+    #[serde(flatten)]
+    pub capabilities: DeploymentCapabilities,
+    /// Maximum concurrent in-flight upstream requests to this deployment.
+    /// `None` means unbounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<u32>,
 }
 
 impl Deployment {
@@ -397,6 +530,12 @@ impl Deployment {
             self.api_base.as_deref(),
             surface,
         )
+    }
+
+    /// Whether this deployment accepts image inputs. A deployment-level
+    /// `vision` setting overrides the provider's `extra.vision`.
+    pub fn supports_vision(&self) -> bool {
+        self.capabilities.vision.unwrap_or(self.extra.vision)
     }
 }
 
@@ -434,6 +573,14 @@ pub struct DeploymentRecord {
     /// The provider's natively served chat shapes, joined at read time.
     #[serde(default)]
     pub shapes: Vec<ProviderShape>,
+    /// Per-deployment model capabilities (context window, output cap,
+    /// reasoning efforts, vision override).
+    #[serde(flatten)]
+    pub capabilities: DeploymentCapabilities,
+    /// Maximum concurrent in-flight upstream requests to this deployment.
+    /// `None` means unbounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<u32>,
     pub created_at: crate::ids::Timestamp,
     pub updated_at: crate::ids::Timestamp,
     pub deleted_at: Option<crate::ids::Timestamp>,
@@ -457,7 +604,15 @@ impl DeploymentRecord {
             health_path: self.health_path.clone(),
             extra: self.extra.clone(),
             shapes: self.shapes.clone(),
+            capabilities: self.capabilities.clone(),
+            max_concurrency: self.max_concurrency,
         }
+    }
+
+    /// Whether this deployment accepts image inputs. A deployment-level
+    /// `vision` setting overrides the provider's `extra.vision`.
+    pub fn supports_vision(&self) -> bool {
+        self.capabilities.vision.unwrap_or(self.extra.vision)
     }
 }
 

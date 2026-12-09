@@ -20,7 +20,7 @@ use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -70,7 +70,10 @@ pub fn router() -> Router<AppState> {
             get(list_deployments).post(create_deployment),
         )
         .route("/deployments/health", get(health_all_models))
-        .route("/deployments/:id", delete(delete_deployment))
+        .route(
+            "/deployments/:id",
+            patch(update_deployment).delete(delete_deployment),
+        )
         .route("/deployments/:id/health", post(health_one_model))
         .route("/models/:id/health", post(health_model))
         .route("/health/last", get(last_health))
@@ -919,6 +922,22 @@ struct CreateModelBody {
     /// URL for http_ok checks (absolute, or relative to api_base's origin).
     #[serde(default)]
     health_path: Option<String>,
+    /// Maximum input/context window in tokens.
+    #[serde(default)]
+    context_length: Option<u64>,
+    /// Maximum output tokens per turn.
+    #[serde(default)]
+    max_completion_tokens: Option<u64>,
+    /// Supported reasoning-effort levels (e.g. `["low", "medium", "high"]`).
+    #[serde(default)]
+    reasoning_efforts: Vec<String>,
+    /// Per-deployment image-input override (inherits provider `extra.vision`
+    /// when omitted).
+    #[serde(default)]
+    vision: Option<bool>,
+    /// Maximum concurrent in-flight upstream requests (`None` = unbounded).
+    #[serde(default)]
+    max_concurrency: Option<u32>,
 }
 
 /// Create or edit a provider: one endpoint, its credentials, and the extras
@@ -1218,6 +1237,8 @@ async fn create_deployments_bulk(
             pricing: None,
             health_check: Default::default(),
             health_path: None,
+            capabilities: Default::default(),
+            max_concurrency: None,
         };
         match state.store.seed_deployment(&dep).await {
             Ok(true) => created += 1,
@@ -1418,6 +1439,20 @@ async fn create_deployment(
         Ok(n) => n,
         Err(r) => return r,
     };
+    let mut capabilities = yb_core::DeploymentCapabilities {
+        context_length: body.context_length,
+        max_completion_tokens: body.max_completion_tokens,
+        reasoning_efforts: body.reasoning_efforts,
+        vision: body.vision,
+        rest: serde_json::Map::new(),
+    };
+    if let Err(e) = capabilities.validate_and_normalize() {
+        return error_response(&e);
+    }
+    let max_concurrency = match yb_core::validate_max_concurrency(body.max_concurrency) {
+        Ok(v) => v,
+        Err(e) => return error_response(&e),
+    };
     let dep = yb_core::NewDeployment {
         model_name,
         provider_name,
@@ -1427,6 +1462,8 @@ async fn create_deployment(
         pricing: body.pricing,
         health_check: body.health_check,
         health_path: body.health_path,
+        capabilities,
+        max_concurrency,
     };
     let created = match state.store.create_deployment(&dep).await {
         Ok(d) => d,
@@ -1436,6 +1473,120 @@ async fn create_deployment(
         return error_response(&e);
     }
     respond(Ok(created))
+}
+
+/// `PATCH /deployments/:id` — update a deployment's capability metadata and
+/// concurrency ceiling, then hot-reload (admin only). A field left out keeps
+/// its current value; `null` clears it.
+async fn update_deployment(
+    principal: Principal,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<serde_json::Map<String, serde_json::Value>>,
+) -> Response {
+    if let Err(r) = authz(&principal, Action::EditConfig) {
+        return r;
+    }
+    let dep = match state.store.get_deployment(&id).await {
+        Ok(Some(d)) => d,
+        Ok(None) => return error_response(&Error::NotFound("deployment".into())),
+        Err(e) => return error_response(&e),
+    };
+    let mut capabilities = dep.capabilities;
+    let mut max_concurrency = dep.max_concurrency;
+
+    let parse_opt_u64 = |field: &str, current: Option<u64>| -> Result<Option<u64>, Response> {
+        match body.get(field) {
+            None => Ok(current),
+            Some(serde_json::Value::Null) => Ok(None),
+            Some(v) => match v.as_u64() {
+                Some(n) => Ok(Some(n)),
+                None => Err(error_response(&Error::BadRequest(format!(
+                    "{field} must be a positive integer or null"
+                )))),
+            },
+        }
+    };
+
+    capabilities.context_length = match parse_opt_u64("context_length", capabilities.context_length)
+    {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    capabilities.max_completion_tokens =
+        match parse_opt_u64("max_completion_tokens", capabilities.max_completion_tokens) {
+            Ok(v) => v,
+            Err(r) => return r,
+        };
+    if let Some(v) = body.get("reasoning_efforts") {
+        capabilities.reasoning_efforts = match v {
+            serde_json::Value::Null => Vec::new(),
+            serde_json::Value::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    match item.as_str() {
+                        Some(s) => out.push(s.to_string()),
+                        None => {
+                            return error_response(&Error::BadRequest(
+                                "reasoning_efforts must be an array of strings or null".into(),
+                            ))
+                        }
+                    }
+                }
+                out
+            }
+            _ => {
+                return error_response(&Error::BadRequest(
+                    "reasoning_efforts must be an array of strings or null".into(),
+                ))
+            }
+        };
+    }
+    if let Some(v) = body.get("vision") {
+        capabilities.vision = match v {
+            serde_json::Value::Null => None,
+            serde_json::Value::Bool(b) => Some(*b),
+            _ => {
+                return error_response(&Error::BadRequest(
+                    "vision must be a boolean or null".into(),
+                ))
+            }
+        };
+    }
+    if let Some(v) = body.get("max_concurrency") {
+        max_concurrency = match v {
+            serde_json::Value::Null => None,
+            val => match val.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                Some(n) => Some(n),
+                None => {
+                    return error_response(&Error::BadRequest(
+                        "max_concurrency must be a positive integer or null".into(),
+                    ))
+                }
+            },
+        };
+    }
+
+    if let Err(e) = capabilities.validate_and_normalize() {
+        return error_response(&e);
+    }
+    let max_concurrency = match yb_core::validate_max_concurrency(max_concurrency) {
+        Ok(v) => v,
+        Err(e) => return error_response(&e),
+    };
+
+    let updated = match state
+        .store
+        .update_deployment_metadata(&id, &capabilities, max_concurrency)
+        .await
+    {
+        Ok(d) => d,
+        Err(e) => return error_response(&e),
+    };
+    if let Err(e) = state.reload_models().await {
+        return error_response(&e);
+    }
+    respond(Ok(updated))
 }
 
 /// `DELETE /deployments/:id` — soft-delete a deployment and hot-reload (admin only).

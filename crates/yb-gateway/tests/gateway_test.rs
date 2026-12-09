@@ -255,6 +255,14 @@ impl Store for RecordingStore {
     ) -> Result<yb_core::DeploymentRecord> {
         unimplemented!("RecordingStore only serves the request path")
     }
+    async fn update_deployment_metadata(
+        &self,
+        _id: &str,
+        _capabilities: &yb_core::DeploymentCapabilities,
+        _max_concurrency: Option<u32>,
+    ) -> Result<yb_core::DeploymentRecord> {
+        unimplemented!("RecordingStore only serves the request path")
+    }
     async fn delete_deployment(&self, _id: &str) -> Result<()> {
         Ok(())
     }
@@ -342,6 +350,11 @@ fn test_router() -> DeploymentRouter {
             health_check: Default::default(),
             health_path: None,
             extra: Default::default(),
+            context_length: None,
+            max_completion_tokens: None,
+            reasoning_efforts: Vec::new(),
+            vision: None,
+            max_concurrency: None,
         }],
     }];
     DeploymentRouter::from_models(models, HashMap::new(), HashMap::new(), Strategy::Simple)
@@ -362,6 +375,11 @@ fn responses_router() -> DeploymentRouter {
             health_check: Default::default(),
             health_path: None,
             extra: Default::default(),
+            context_length: None,
+            max_completion_tokens: None,
+            reasoning_efforts: Vec::new(),
+            vision: None,
+            max_concurrency: None,
         }],
     }];
     DeploymentRouter::from_models(models, HashMap::new(), HashMap::new(), Strategy::Simple)
@@ -474,6 +492,11 @@ async fn responses_route_replays_request_body_except_the_model_id() {
             health_check: Default::default(),
             health_path: None,
             extra: Default::default(),
+            context_length: None,
+            max_completion_tokens: None,
+            reasoning_efforts: Vec::new(),
+            vision: None,
+            max_concurrency: None,
         }],
     }];
     let router =
@@ -722,6 +745,11 @@ fn embed_router() -> DeploymentRouter {
                 health_check: Default::default(),
                 health_path: None,
                 extra: Default::default(),
+                context_length: None,
+                max_completion_tokens: None,
+                reasoning_efforts: Vec::new(),
+                vision: None,
+                max_concurrency: None,
             }],
         },
         ModelConfig {
@@ -738,6 +766,11 @@ fn embed_router() -> DeploymentRouter {
                 health_check: Default::default(),
                 health_path: None,
                 extra: Default::default(),
+                context_length: None,
+                max_completion_tokens: None,
+                reasoning_efforts: Vec::new(),
+                vision: None,
+                max_concurrency: None,
             }],
         },
     ];
@@ -921,6 +954,11 @@ fn media_router() -> DeploymentRouter {
             health_check: Default::default(),
             health_path: None,
             extra: Default::default(),
+            context_length: None,
+            max_completion_tokens: None,
+            reasoning_efforts: Vec::new(),
+            vision: None,
+            max_concurrency: None,
         }],
     };
     DeploymentRouter::from_models(
@@ -1129,6 +1167,11 @@ async fn a_video_is_found_on_the_deployment_that_made_it() {
         health_check: Default::default(),
         health_path: None,
         extra: Default::default(),
+        context_length: None,
+        max_completion_tokens: None,
+        reasoning_efforts: Vec::new(),
+        vision: None,
+        max_concurrency: None,
     };
     let router = DeploymentRouter::from_models(
         vec![ModelConfig {
@@ -1285,6 +1328,11 @@ async fn an_unreachable_video_engine_is_passed_over() {
         health_check: Default::default(),
         health_path: None,
         extra: Default::default(),
+        context_length: None,
+        max_completion_tokens: None,
+        reasoning_efforts: Vec::new(),
+        vision: None,
+        max_concurrency: None,
     };
     // "wan/job_1/sig".
     let id = "video_d2FuL2pvYl8xL3NpZw";
@@ -1347,6 +1395,8 @@ fn shaped_router(own: WireFormat, shapes: &[(WireFormat, Option<&str>)]) -> Depl
                 api_base: b.map(str::to_string),
             })
             .collect(),
+        capabilities: Default::default(),
+        max_concurrency: None,
         created_at: now(),
         updated_at: now(),
         deleted_at: None,
@@ -1522,6 +1572,8 @@ async fn a_deployment_serving_the_clients_shape_is_tried_first() {
         health_path: None,
         extra: Default::default(),
         shapes: Vec::new(),
+        capabilities: Default::default(),
+        max_concurrency: None,
         created_at: now(),
         updated_at: now(),
         deleted_at: None,
@@ -1584,6 +1636,8 @@ fn qe_router() -> DeploymentRouter {
         health_path: None,
         extra,
         shapes: Vec::new(),
+        capabilities: Default::default(),
+        max_concurrency: None,
         created_at: now(),
         updated_at: now(),
         deleted_at: None,
@@ -1731,6 +1785,11 @@ async fn stream_prose_containing_done_or_message_stop_does_not_truncate() {
                 health_check: Default::default(),
                 health_path: None,
                 extra: Default::default(),
+                context_length: None,
+                max_completion_tokens: None,
+                reasoning_efforts: Vec::new(),
+                vision: None,
+                max_concurrency: None,
             }],
         }],
         HashMap::new(),
@@ -1784,6 +1843,11 @@ async fn stream_prose_containing_done_or_message_stop_does_not_truncate() {
                 health_check: Default::default(),
                 health_path: None,
                 extra: Default::default(),
+                context_length: None,
+                max_completion_tokens: None,
+                reasoning_efforts: Vec::new(),
+                vision: None,
+                max_concurrency: None,
             }],
         }],
         HashMap::new(),
@@ -1838,6 +1902,11 @@ async fn translated_openai_stream_without_include_usage_meters_tpm_and_stamps_id
                 health_check: Default::default(),
                 health_path: None,
                 extra: Default::default(),
+                context_length: None,
+                max_completion_tokens: None,
+                reasoning_efforts: Vec::new(),
+                vision: None,
+                max_concurrency: None,
             }],
         }],
         HashMap::new(),
@@ -1933,6 +2002,11 @@ async fn chat_handle_retries_once_on_connection_lost() {
                 health_check: Default::default(),
                 health_path: None,
                 extra: Default::default(),
+                context_length: None,
+                max_completion_tokens: None,
+                reasoning_efforts: Vec::new(),
+                vision: None,
+                max_concurrency: None,
             }],
         }],
         HashMap::new(),
@@ -1957,4 +2031,434 @@ async fn chat_handle_retries_once_on_connection_lost() {
     let out: Value = serde_json::from_slice(&collect(resp).await).unwrap();
     assert_eq!(out["choices"][0]["message"]["content"], "recovered");
     assert_eq!(client.attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn max_concurrency_serializes_streaming_turns_and_releases_on_drop() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct SlotGuard(Arc<AtomicUsize>);
+    impl Drop for SlotGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    struct HeldStreamUpstream {
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+        started: Arc<AtomicUsize>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl UpstreamClient for HeldStreamUpstream {
+        async fn send(
+            &self,
+            _req: yb_providers::UpstreamRequest,
+        ) -> Result<yb_providers::UpstreamResponse> {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+            self.started.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_waiters();
+
+            let release = self.release.clone();
+            let guard = SlotGuard(self.in_flight.clone());
+            let s = futures::stream::unfold(
+                (release, Some(guard), 0u8),
+                |(rel, g, step)| async move {
+                    match step {
+                    0 => Some((
+                        Ok(bytes::Bytes::from_static(
+                            b"data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+                        )),
+                        (rel, g, 1),
+                    )),
+                    1 => {
+                        rel.notified().await;
+                        Some((
+                            Ok(bytes::Bytes::from_static(
+                                b"data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}\n\ndata: [DONE]\n\n",
+                            )),
+                            (rel, g, 2),
+                        ))
+                    }
+                    _ => {
+                        drop(g);
+                        None
+                    }
+                }
+                },
+            );
+            Ok(yb_providers::UpstreamResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+                body: yb_providers::ResponseBody::Stream(Box::pin(s)),
+            })
+        }
+    }
+
+    let upstream = Arc::new(HeldStreamUpstream {
+        in_flight: Arc::new(AtomicUsize::new(0)),
+        max_in_flight: Arc::new(AtomicUsize::new(0)),
+        started: Arc::new(AtomicUsize::new(0)),
+        entered: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    });
+    let router = DeploymentRouter::from_models(
+        vec![ModelConfig {
+            model_name: "local-m".into(),
+            aliases: vec![],
+            deployments: vec![DeploymentConfig {
+                provider: "local".into(),
+                upstream_model: "local-m".into(),
+                api_base: None,
+                api_key: None,
+                upstream_format: WireFormat::OpenaiChat.into(),
+                weight: 1,
+                pricing: None,
+                health_check: Default::default(),
+                health_path: None,
+                extra: Default::default(),
+                context_length: None,
+                max_completion_tokens: None,
+                reasoning_efforts: Vec::new(),
+                vision: None,
+                max_concurrency: Some(1),
+            }],
+        }],
+        HashMap::new(),
+        HashMap::new(),
+        Strategy::Simple,
+    );
+    let store = Arc::new(RecordingStore::default());
+    let gw = Arc::new(Gateway::new(
+        upstream.clone(),
+        Arc::new(router),
+        store.clone(),
+        Arc::new(NullLogger),
+    ));
+
+    let body = serde_json::to_vec(&json!({
+        "model": "local-m",
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+
+    // Turn 1 starts streaming and holds the sole concurrency slot open.
+    let resp1 = gw
+        .handle(WireFormat::OpenaiChat, &body, RequestCtx::new())
+        .await
+        .unwrap();
+    assert_eq!(upstream.started.load(Ordering::SeqCst), 1);
+    assert_eq!(upstream.in_flight.load(Ordering::SeqCst), 1);
+
+    // Turn 2 arrives concurrently and must queue until Turn 1 finishes.
+    let gw2 = gw.clone();
+    let body2 = body.clone();
+    let t2 = tokio::spawn(async move {
+        let resp = gw2
+            .handle(WireFormat::OpenaiChat, &body2, RequestCtx::new())
+            .await
+            .unwrap();
+        collect(resp).await
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    assert_eq!(
+        upstream.started.load(Ordering::SeqCst),
+        1,
+        "turn 2 must not enter upstream while turn 1 holds the slot"
+    );
+
+    // Release and drain Turn 1; Turn 2 should now enter upstream.
+    upstream.release.notify_one();
+    let bytes1 = collect(resp1).await;
+    assert!(String::from_utf8_lossy(&bytes1).contains("data: [DONE]"));
+
+    // Wait for Turn 2 to enter upstream, then release it.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while upstream.started.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("turn 2 enters upstream once turn 1 releases slot");
+    upstream.release.notify_one();
+    let bytes2 = t2.await.unwrap();
+    assert!(String::from_utf8_lossy(&bytes2).contains("data: [DONE]"));
+    assert_eq!(
+        upstream.max_in_flight.load(Ordering::SeqCst),
+        1,
+        "never more than one turn in flight on a max_concurrency=1 deployment"
+    );
+
+    // Turn 2 waited in the gateway queue, so telemetry records queue_ms.
+    {
+        let telemetry = store.telemetry.lock().unwrap();
+        assert!(
+            telemetry.iter().any(|t| t.queue_ms.is_some()),
+            "queued turn should record queue_ms: {telemetry:?}"
+        );
+    }
+
+    // Client abandoning a stream mid-flight must immediately free the slot.
+    let resp3 = gw
+        .handle(WireFormat::OpenaiChat, &body, RequestCtx::new())
+        .await
+        .unwrap();
+    assert_eq!(upstream.started.load(Ordering::SeqCst), 3);
+    drop(resp3);
+
+    let resp4 = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        gw.handle(WireFormat::OpenaiChat, &body, RequestCtx::new()),
+    )
+    .await
+    .expect("dropped stream must release concurrency slot immediately")
+    .unwrap();
+    assert_eq!(upstream.started.load(Ordering::SeqCst), 4);
+    upstream.release.notify_one();
+    let _ = collect(resp4).await;
+}
+
+#[tokio::test]
+async fn max_concurrency_spills_over_and_wakes_on_first_free_replica() {
+    use tokio::sync::Notify;
+
+    struct DualHeldUpstream {
+        release_primary: Arc<Notify>,
+        release_secondary: Arc<Notify>,
+        hits: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl UpstreamClient for DualHeldUpstream {
+        async fn send(
+            &self,
+            req: yb_providers::UpstreamRequest,
+        ) -> Result<yb_providers::UpstreamResponse> {
+            let is_primary = req.url.contains("primary.test");
+            let tag = if is_primary { "primary" } else { "secondary" };
+            self.hits.lock().unwrap().push(tag.into());
+            let release = if is_primary {
+                self.release_primary.clone()
+            } else {
+                self.release_secondary.clone()
+            };
+            let chunk_done = format!(
+                "data: {{\"id\":\"s\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"{tag}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}}}\n\ndata: [DONE]\n\n"
+            );
+            let s = futures::stream::unfold(
+                (release, chunk_done, 0u8),
+                |(rel, done, step)| async move {
+                    match step {
+                        0 => {
+                            rel.notified().await;
+                            Some((Ok(bytes::Bytes::from(done)), (rel, String::new(), 1)))
+                        }
+                        _ => None,
+                    }
+                },
+            );
+            Ok(yb_providers::UpstreamResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+                body: yb_providers::ResponseBody::Stream(Box::pin(s)),
+            })
+        }
+    }
+
+    let upstream = Arc::new(DualHeldUpstream {
+        release_primary: Arc::new(Notify::new()),
+        release_secondary: Arc::new(Notify::new()),
+        hits: Arc::new(Mutex::new(Vec::new())),
+    });
+
+    // Primary model "m" falls back to "m-backup" so candidate order is
+    // deterministically [primary, secondary], each capped at max_concurrency=1.
+    let mk_dep = |provider: &str, host: &str| DeploymentConfig {
+        provider: provider.into(),
+        upstream_model: "m".into(),
+        api_base: Some(format!("http://{host}/v1")),
+        api_key: None,
+        upstream_format: WireFormat::OpenaiChat.into(),
+        weight: 1,
+        pricing: None,
+        health_check: Default::default(),
+        health_path: None,
+        extra: Default::default(),
+        context_length: None,
+        max_completion_tokens: None,
+        reasoning_efforts: Vec::new(),
+        vision: None,
+        max_concurrency: Some(1),
+    };
+    let router = DeploymentRouter::from_models(
+        vec![
+            ModelConfig {
+                model_name: "m".into(),
+                aliases: vec![],
+                deployments: vec![mk_dep("p-primary", "primary.test")],
+            },
+            ModelConfig {
+                model_name: "m-backup".into(),
+                aliases: vec![],
+                deployments: vec![mk_dep("p-secondary", "secondary.test")],
+            },
+        ],
+        HashMap::from([("m".into(), vec!["m-backup".into()])]),
+        HashMap::new(),
+        Strategy::Simple,
+    );
+    let gw = Arc::new(Gateway::new(
+        upstream.clone(),
+        Arc::new(router),
+        Arc::new(RecordingStore::default()),
+        Arc::new(NullLogger),
+    ));
+    let body = serde_json::to_vec(&json!({
+        "model": "m",
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+
+    // Request 1 takes primary's sole slot.
+    let resp1 = gw
+        .handle(WireFormat::OpenaiChat, &body, RequestCtx::new())
+        .await
+        .unwrap();
+    assert_eq!(*upstream.hits.lock().unwrap(), vec!["primary"]);
+
+    // Request 2 arrives while primary is busy → spills over immediately to secondary.
+    let resp2 = gw
+        .handle(WireFormat::OpenaiChat, &body, RequestCtx::new())
+        .await
+        .unwrap();
+    assert_eq!(*upstream.hits.lock().unwrap(), vec!["primary", "secondary"]);
+
+    // Request 3 arrives while BOTH are busy → queues until whichever frees first.
+    let gw3 = gw.clone();
+    let body3 = body.clone();
+    let t3 = tokio::spawn(async move {
+        let resp = gw3
+            .handle(WireFormat::OpenaiChat, &body3, RequestCtx::new())
+            .await
+            .unwrap();
+        collect(resp).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(upstream.hits.lock().unwrap().len(), 2);
+
+    // Free ONLY secondary (primary remains held) → Request 3 must immediately
+    // take secondary instead of blocking behind primary!
+    upstream.release_secondary.notify_one();
+    let _ = collect(resp2).await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while upstream.hits.lock().unwrap().len() < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("turn 3 should wake on whichever busy replica frees first");
+    assert_eq!(
+        *upstream.hits.lock().unwrap(),
+        vec!["primary", "secondary", "secondary"]
+    );
+
+    // Finish Request 3 and Request 1 cleanly.
+    upstream.release_secondary.notify_one();
+    let out3 = t3.await.unwrap();
+    assert!(String::from_utf8_lossy(&out3).contains("secondary"));
+
+    upstream.release_primary.notify_one();
+    let out1 = collect(resp1).await;
+    assert!(String::from_utf8_lossy(&out1).contains("primary"));
+}
+
+#[tokio::test]
+async fn max_concurrency_serializes_embeddings() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use yb_core::EmbedFormat;
+
+    struct SlowEmbedUpstream {
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl UpstreamClient for SlowEmbedUpstream {
+        async fn send(
+            &self,
+            _req: yb_providers::UpstreamRequest,
+        ) -> Result<yb_providers::UpstreamResponse> {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(yb_providers::UpstreamResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: yb_providers::ResponseBody::Full(
+                    serde_json::to_vec(&json!({
+                        "object": "list",
+                        "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+                        "model": "emb",
+                        "usage": {"prompt_tokens": 3, "total_tokens": 3}
+                    }))
+                    .unwrap(),
+                ),
+            })
+        }
+    }
+
+    let upstream = Arc::new(SlowEmbedUpstream {
+        in_flight: AtomicUsize::new(0),
+        max_in_flight: AtomicUsize::new(0),
+    });
+    let router = DeploymentRouter::from_models(
+        vec![ModelConfig {
+            model_name: "emb".into(),
+            aliases: vec![],
+            deployments: vec![DeploymentConfig {
+                provider: "local".into(),
+                upstream_model: "emb".into(),
+                api_base: None,
+                api_key: None,
+                upstream_format: EmbedFormat::OpenaiEmbed.into(),
+                weight: 1,
+                pricing: None,
+                health_check: Default::default(),
+                health_path: None,
+                extra: Default::default(),
+                context_length: None,
+                max_completion_tokens: None,
+                reasoning_efforts: Vec::new(),
+                vision: None,
+                max_concurrency: Some(1),
+            }],
+        }],
+        HashMap::new(),
+        HashMap::new(),
+        Strategy::Simple,
+    );
+    let gw = Arc::new(Gateway::new(
+        upstream.clone(),
+        Arc::new(router),
+        Arc::new(RecordingStore::default()),
+        Arc::new(NullLogger),
+    ));
+    let body = serde_json::to_vec(&json!({"model": "emb", "input": "hello"})).unwrap();
+    let (r1, r2) = tokio::join!(
+        gw.handle_embed(EmbedFormat::OpenaiEmbed, &body, RequestCtx::new()),
+        gw.handle_embed(EmbedFormat::OpenaiEmbed, &body, RequestCtx::new()),
+    );
+    assert_eq!(r1.unwrap().status(), 200);
+    assert_eq!(r2.unwrap().status(), 200);
+    assert_eq!(upstream.max_in_flight.load(Ordering::SeqCst), 1);
 }

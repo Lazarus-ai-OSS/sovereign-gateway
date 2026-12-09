@@ -312,6 +312,8 @@ mod tests {
             health_path: path.map(str::to_string),
             extra: Default::default(),
             shapes: Vec::new(),
+            capabilities: Default::default(),
+            max_concurrency: None,
             created_at: yb_core::now(),
             updated_at: yb_core::now(),
             deleted_at: None,

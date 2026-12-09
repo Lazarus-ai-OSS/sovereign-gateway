@@ -124,21 +124,26 @@ impl DeploymentRouter {
             .into_iter()
             .flat_map(|mc| {
                 let model_id = cfg_model_id(&mc.model_name);
-                mc.deployments.into_iter().map(move |dc| Deployment {
-                    model_id: model_id.clone(),
-                    model_name: mc.model_name.clone(),
-                    provider_id: cfg_provider_id(&dc.provider),
-                    provider: dc.provider,
-                    upstream_model: dc.upstream_model,
-                    api_base: dc.api_base,
-                    api_key: dc.api_key,
-                    upstream_format: dc.upstream_format,
-                    weight: dc.weight,
-                    pricing: dc.pricing,
-                    health_check: dc.health_check,
-                    health_path: dc.health_path,
-                    extra: dc.extra.clone(),
-                    shapes: Vec::new(),
+                mc.deployments.into_iter().map(move |dc| {
+                    let capabilities = dc.capabilities();
+                    Deployment {
+                        model_id: model_id.clone(),
+                        model_name: mc.model_name.clone(),
+                        provider_id: cfg_provider_id(&dc.provider),
+                        provider: dc.provider,
+                        upstream_model: dc.upstream_model,
+                        api_base: dc.api_base,
+                        api_key: dc.api_key,
+                        upstream_format: dc.upstream_format,
+                        weight: dc.weight,
+                        pricing: dc.pricing,
+                        health_check: dc.health_check,
+                        health_path: dc.health_path,
+                        extra: dc.extra.clone(),
+                        shapes: Vec::new(),
+                        capabilities,
+                        max_concurrency: dc.max_concurrency,
+                    }
                 })
             })
             .collect();
@@ -358,6 +363,11 @@ mod tests {
             health_check: Default::default(),
             health_path: None,
             extra: Default::default(),
+            context_length: None,
+            max_completion_tokens: None,
+            reasoning_efforts: Vec::new(),
+            vision: None,
+            max_concurrency: None,
         }
     }
 
@@ -516,6 +526,8 @@ mod tests {
             health_path: None,
             extra: Default::default(),
             shapes: Vec::new(),
+            capabilities: Default::default(),
+            max_concurrency: None,
             created_at: yb_core::now(),
             updated_at: yb_core::now(),
             deleted_at: None,

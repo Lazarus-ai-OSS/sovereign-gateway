@@ -13,7 +13,10 @@ use crate::model::{
     TelemetryRecord, User,
 };
 use crate::principal::KeyAuth;
-use crate::routing::{DeploymentRecord, HealthRecord, ModelRecord, NewDeployment, ProviderRecord};
+use crate::routing::{
+    DeploymentCapabilities, DeploymentRecord, HealthRecord, ModelRecord, NewDeployment,
+    ProviderRecord,
+};
 use crate::spend::{Budget, Period, RollupDelta, SpendRow, SubjectType, UsageRow};
 use async_trait::async_trait;
 
@@ -176,6 +179,14 @@ pub trait Store: Send + Sync {
     async fn get_deployment(&self, id: &str) -> crate::Result<Option<DeploymentRecord>>;
     /// Create a deployment, resolving (or creating) its model by name. Atomic.
     async fn create_deployment(&self, dep: &NewDeployment) -> crate::Result<DeploymentRecord>;
+    /// Update a deployment's capability metadata and concurrency ceiling.
+    /// `NotFound` if `id` does not exist or was deleted.
+    async fn update_deployment_metadata(
+        &self,
+        id: &str,
+        capabilities: &DeploymentCapabilities,
+        max_concurrency: Option<u32>,
+    ) -> crate::Result<DeploymentRecord>;
     async fn delete_deployment(&self, id: &str) -> crate::Result<()>;
     /// Idempotently seed a deployment by its identity tuple (model + provider +
     /// upstream model + api base). Returns `true` if a new row was inserted.
