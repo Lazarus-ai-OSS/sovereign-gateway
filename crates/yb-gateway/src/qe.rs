@@ -710,6 +710,7 @@ impl StreamState {
 
 impl Drop for StreamState {
     fn drop(&mut self) {
+        self.rctx.release_slot();
         if self.recorded {
             return;
         }

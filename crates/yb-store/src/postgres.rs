@@ -15,7 +15,8 @@ use yb_core::model::{
 };
 use yb_core::principal::KeyAuth;
 use yb_core::routing::{
-    DeploymentRecord, HealthRecord, ModelRecord, NewDeployment, ProviderRecord,
+    DeploymentCapabilities, DeploymentRecord, HealthRecord, ModelRecord, NewDeployment,
+    ProviderRecord,
 };
 use yb_core::spend::{Budget, BudgetAction, Period, RollupDelta, SpendRow, SubjectType, UsageRow};
 use yb_core::{new_id, now, Error, LimitColumns, Micros, Result, Store, Timestamp};
@@ -90,7 +91,8 @@ fn enc_enum<T: serde::Serialize>(v: &T) -> String {
 const DEPLOYMENT_COLS: &str = "d.id, d.model_id, m.name AS model_name, \
      d.provider_id, p.name AS provider, p.api_base, p.api_key, p.extra, p.shapes, \
      d.upstream_model, d.upstream_format, d.weight, d.pricing, \
-     d.health_check, d.health_path, d.created_at, d.updated_at, d.deleted_at";
+     d.health_check, d.health_path, d.capabilities, d.max_concurrency, \
+     d.created_at, d.updated_at, d.deleted_at";
 
 /// The join every deployment read goes through, paired with [`DEPLOYMENT_COLS`].
 const DEPLOYMENT_FROM: &str = "FROM deployments d JOIN models m ON m.id = d.model_id \
@@ -121,6 +123,21 @@ fn dec_extra(raw: Option<String>) -> yb_core::Extra {
 /// Decode the `shapes` column. Like `extra`, an unreadable value means "none
 /// declared" rather than an error that takes down the model list.
 fn dec_shapes(raw: Option<String>) -> Vec<yb_core::ProviderShape> {
+    raw.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default()
+}
+
+/// Encode a deployment's `capabilities` object as JSON (`{}` when empty).
+fn enc_capabilities(c: &DeploymentCapabilities) -> String {
+    serde_json::to_string(c).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Decode the `capabilities` column. Like `extra`, a NULL/blank/unparseable
+/// value means "no capabilities declared" rather than failing the model list.
+fn dec_capabilities(raw: Option<String>) -> DeploymentCapabilities {
     raw.as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -276,6 +293,7 @@ fn map_deployment(r: &PgRow) -> Result<DeploymentRecord> {
     let fmt_s: String = r.try_get("upstream_format").map_err(storage_err)?;
     let pricing_s: Option<String> = r.try_get("pricing").map_err(storage_err)?;
     let weight: i32 = r.try_get("weight").map_err(storage_err)?;
+    let max_concurrency: Option<i32> = r.try_get("max_concurrency").map_err(storage_err)?;
     Ok(DeploymentRecord {
         id: r.try_get("id").map_err(storage_err)?,
         model_id: r.try_get("model_id").map_err(storage_err)?,
@@ -299,6 +317,10 @@ fn map_deployment(r: &PgRow) -> Result<DeploymentRecord> {
         health_path: r.try_get("health_path").map_err(storage_err)?,
         extra: dec_extra(r.try_get("extra").ok()),
         shapes: dec_shapes(r.try_get("shapes").ok()),
+        capabilities: dec_capabilities(r.try_get("capabilities").ok()),
+        max_concurrency: max_concurrency
+            .filter(|&n| n > 0)
+            .and_then(|n| u32::try_from(n).ok()),
         created_at: r.try_get("created_at").map_err(storage_err)?,
         updated_at: r.try_get("updated_at").map_err(storage_err)?,
         deleted_at: r.try_get("deleted_at").map_err(storage_err)?,
@@ -1357,11 +1379,12 @@ impl Store for PostgresStore {
         let model = self.ensure_model(&dep.model_name).await?;
         let provider = self.ensure_provider(&dep.provider_name).await?;
         let id = new_id();
+        let stamp = now();
         sqlx::query(
             "INSERT INTO deployments (id, model_id, provider_id, upstream_model, \
              upstream_format, weight, pricing, health_check, health_path, \
-             created_at, updated_at, deleted_at) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULL)",
+             capabilities, max_concurrency, created_at, updated_at, deleted_at) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NULL)",
         )
         .bind(&id)
         .bind(&model.id)
@@ -1372,12 +1395,39 @@ impl Store for PostgresStore {
         .bind(enc_pricing(&dep.pricing))
         .bind(dep.health_check.as_str())
         .bind(&dep.health_path)
-        .bind(now())
-        .bind(now())
+        .bind(enc_capabilities(&dep.capabilities))
+        .bind(dep.max_concurrency.map(|n| n as i32))
+        .bind(stamp)
+        .bind(stamp)
         .execute(&self.pool)
         .await
         .map_err(storage_err)?;
         self.get_deployment(&id)
+            .await?
+            .ok_or_else(|| Error::NotFound("deployment".into()))
+    }
+
+    async fn update_deployment_metadata(
+        &self,
+        id: &str,
+        capabilities: &DeploymentCapabilities,
+        max_concurrency: Option<u32>,
+    ) -> Result<DeploymentRecord> {
+        let res = sqlx::query(
+            "UPDATE deployments SET capabilities = $1, max_concurrency = $2, updated_at = $3 \
+             WHERE id = $4 AND deleted_at IS NULL",
+        )
+        .bind(enc_capabilities(capabilities))
+        .bind(max_concurrency.map(|n| n as i32))
+        .bind(now())
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(storage_err)?;
+        if res.rows_affected() == 0 {
+            return Err(Error::NotFound("deployment".into()));
+        }
+        self.get_deployment(id)
             .await?
             .ok_or_else(|| Error::NotFound("deployment".into()))
     }
@@ -1397,9 +1447,10 @@ impl Store for PostgresStore {
         let provider = self.ensure_provider(&dep.provider_name).await?;
         // Mirrors `deployments_identity_uq`. Every column is NOT NULL now that
         // api_base has moved to the provider, so this needs no COALESCE.
-        let exists = sqlx::query(
-            "SELECT 1 FROM deployments WHERE model_id = $1 AND provider_id = $2 \
-             AND upstream_model = $3 AND deleted_at IS NULL",
+        let existing = sqlx::query(
+            "SELECT id, capabilities, max_concurrency FROM deployments \
+             WHERE model_id = $1 AND provider_id = $2 AND upstream_model = $3 \
+             AND deleted_at IS NULL",
         )
         .bind(&model.id)
         .bind(&provider.id)
@@ -1407,7 +1458,23 @@ impl Store for PostgresStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(storage_err)?;
-        if exists.is_some() {
+        if let Some(row) = existing {
+            if !dep.capabilities.is_empty() || dep.max_concurrency.is_some() {
+                let id: String = row.try_get("id").map_err(storage_err)?;
+                let current_caps = dec_capabilities(row.try_get("capabilities").ok());
+                let current_mc = row
+                    .try_get::<Option<i32>, _>("max_concurrency")
+                    .map_err(storage_err)?
+                    .filter(|&n| n > 0)
+                    .and_then(|n| u32::try_from(n).ok());
+                let mut merged_caps = current_caps.clone();
+                merged_caps.merge_from(&dep.capabilities);
+                let merged_mc = dep.max_concurrency.or(current_mc);
+                if merged_caps != current_caps || merged_mc != current_mc {
+                    self.update_deployment_metadata(&id, &merged_caps, merged_mc)
+                        .await?;
+                }
+            }
             return Ok(false);
         }
         self.create_deployment(dep).await?;

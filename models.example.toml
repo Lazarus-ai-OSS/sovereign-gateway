@@ -42,6 +42,11 @@ model_name = "gpt-4o"            # the public name clients request
   # health_check = "none"        # none | http_ok | models_list | probe — independent of upstream_format
   # health_path = "/health"      # for http_ok: absolute URL, or path on the provider's api_base
   # pricing = { input_per_1m = 2.5, output_per_1m = 10.0 }   # optional USD/1M overrides
+  # context_length = 128000      # optional max context window (tokens), surfaced on GET /v1/models
+  # max_completion_tokens = 16384 # optional max output tokens per turn, surfaced on GET /v1/models
+  # reasoning_efforts = ["low", "medium", "high"]            # optional supported effort levels
+  # vision = true                # optional per-deployment override of provider extra.vision
+  # max_concurrency = 4          # optional cap on in-flight upstream turns (spill over or queue)
 
 [[model]]
 model_name = "claude-3-5-sonnet"
@@ -117,6 +122,14 @@ model_name = "glm-5"
   provider = "qe"
   upstream_model = "glm-5"
   upstream_format = "openai_chat"   # the translation target for other shapes
+  # Local or single-accelerator backends can declare capabilities for model
+  # discovery (/v1/models) and cap concurrent in-flight requests so extra turns
+  # spill over to another replica or queue in the gateway instead of overloading
+  # the engine:
+  # context_length = 131072
+  # max_completion_tokens = 8192
+  # reasoning_efforts = ["none", "low", "medium", "high"]
+  # max_concurrency = 1
 
 # ---------------------------------------------------------------------------
 # `extra` — an open string→value object on the **provider**, for knobs that

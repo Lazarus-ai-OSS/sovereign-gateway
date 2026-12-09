@@ -614,6 +614,12 @@ async fn seed_models(
         // only aliases still needs a model row for `seed_aliases` to target.
         store.ensure_model(&mc.model_name).await?;
         for dc in &mc.deployments {
+            let mut capabilities = dc.capabilities();
+            capabilities
+                .validate_and_normalize()
+                .map_err(|e| format!("model {:?} ({}): {e}", mc.model_name, dc.provider))?;
+            let max_concurrency = yb_core::validate_max_concurrency(dc.max_concurrency)
+                .map_err(|e| format!("model {:?} ({}): {e}", mc.model_name, dc.provider))?;
             let rec = NewDeployment {
                 model_name: mc.model_name.clone(),
                 provider_name: dc.provider.clone(),
@@ -623,6 +629,8 @@ async fn seed_models(
                 pricing: dc.pricing,
                 health_check: dc.health_check,
                 health_path: dc.health_path.clone(),
+                capabilities,
+                max_concurrency,
             };
             if store.seed_deployment(&rec).await? {
                 inserted += 1;

@@ -10,7 +10,7 @@ It accepts four chat wire formats in front, normalizes through a provider-agnost
 - **Embeddings, including multimodal text+image** — OpenAI `/v1/embeddings` (plus Jina-style multimodal inputs), Gemini `:embedContent`/`:batchEmbedContents`, Cohere `/v2/embed`, and Voyage `/v1/multimodalembeddings` in front; OpenAI-compatible, Gemini, Cohere, Voyage, and Ollama upstreams behind.
 - **Images, speech, transcription and video** — OpenAI `/v1/images/generations`, `/v1/audio/speech`, `/v1/audio/transcriptions` (a multipart form) and `/v1/videos` are routed by model to deployments whose `upstream_format` is `openai_images`, `openai_speech`, `openai_transcription` or `openai_videos`, and forwarded as sent with only the model replaced. A video is made as a job: `GET /v1/videos/{id}`, `GET /v1/videos/{id}/content` and `DELETE /v1/videos/{id}` go to the deployment the id names, and only the making is recorded as a turn.
 - **Provider-agnostic IR** — a hand-rolled intermediate representation (`yb-wire`) covering requests, responses, and SSE streams.
-- **Deterministic routing** — model-to-deployment mapping with ordered fallbacks. No ML routing.
+- **Deterministic routing** — model-to-deployment mapping with ordered fallbacks, optional per-deployment concurrency caps (`max_concurrency`, spilling over to free replicas or queuing), and capability metadata surfaced on `GET /v1/models`. No ML routing.
 - **Access control** — virtual keys, spend tracking and budgets, rate limits, users and teams with RBAC, and per-key model access.
 - **Scoped virtual keys** — `inference` and/or `admin`. An `admin`-scoped key is machine auth for `/admin/v1` (Bearer), disjoint from inference.
 - **Storage-agnostic persistence** — SQLite (default) or Postgres.
@@ -141,7 +141,12 @@ curl -s -b cookies.txt -X POST localhost:8080/admin/v1/providers \
   -d '{"name":"openai","api_key":"sk-..."}'
 curl -s -b cookies.txt -X POST localhost:8080/admin/v1/deployments \
   -H 'content-type: application/json' \
-  -d '{"model_name":"gpt-4o","provider":"openai","upstream_model":"gpt-4o","upstream_format":"openai_chat"}'
+  -d '{"model_name":"gpt-4o","provider":"openai","upstream_model":"gpt-4o","upstream_format":"openai_chat","context_length":128000,"max_completion_tokens":16384,"vision":true}'
+
+# Update a deployment's capabilities or concurrency limit in place (omitted fields keep their values; null clears them).
+curl -s -b cookies.txt -X PATCH localhost:8080/admin/v1/deployments/$DEPLOYMENT_ID \
+  -H 'content-type: application/json' \
+  -d '{"reasoning_efforts":["low","medium","high"],"max_concurrency":2}'
 
 # Rename a model. The old name is kept as an alias automatically, so clients
 # that still send it keep working.

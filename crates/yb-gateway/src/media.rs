@@ -6,14 +6,18 @@
 //! (an image as JSON, speech as audio bytes, a transcript as JSON) comes back
 //! with its own content type. A turn records no tokens, only that it happened.
 
-use yb_core::{Error, MediaFormat, Result, RouteRequest, UpstreamFormat};
+use tokio::sync::OwnedSemaphorePermit;
+use yb_core::{Deployment, Error, MediaFormat, Result, RouteRequest, Timestamp, UpstreamFormat};
 use yb_providers::{
     build_media_url, is_model_not_found, is_retryable, media_auth_headers, HttpMethod,
     ResponseBody, UpstreamRequest,
 };
-use yb_wire::{route_media_request, video_model, Usage};
+use yb_wire::{route_media_request, video_model, MediaRequest, Usage};
 
-use crate::service::{read_body_message, Gateway, GatewayResponse, RequestCtx};
+use crate::service::{
+    combine_wait_ms, read_body_message, waited_ms, DispatchOutcome, Gateway, GatewayResponse,
+    RequestCtx, TurnGuard,
+};
 use crate::wire::wire_err;
 
 impl Gateway {
@@ -48,6 +52,7 @@ impl Gateway {
         }
 
         let mut last_err: Option<Error> = None;
+        let mut busy: Vec<Deployment> = Vec::new();
         let mut saw_other_kind_only = true;
         for deployment in candidates {
             // A media request goes only to a deployment that serves the same
@@ -56,104 +61,58 @@ impl Gateway {
                 continue;
             }
             saw_other_kind_only = false;
-
-            let upstream_body = match request.upstream_body(body, &deployment.upstream_model) {
-                Ok(b) => b,
-                Err(e) => {
-                    let e = wire_err(e);
-                    guard.fail(e.http_status()).await;
-                    return Err(e);
-                }
-            };
-            let mut headers = vec![("content-type".to_string(), content_type.to_string())];
-            headers.extend(media_auth_headers(
-                deployment.api_key.as_deref().unwrap_or_default(),
-            ));
-            yb_providers::append_headers(
-                &mut headers,
-                self.extra_headers(&deployment.extra, &deployment.model_name),
-            );
-            let upstream = UpstreamRequest {
-                url: build_media_url(surface, deployment.api_base.as_deref()),
-                method: Default::default(),
-                headers,
-                body: upstream_body,
-                stream: false,
-            };
-            let response = match self.client.send(upstream).await {
-                Ok(r) => r,
-                Err(e) => {
-                    last_err = Some(e);
+            let permit = match self.concurrency.try_acquire(&deployment) {
+                Ok(permit) => permit,
+                Err(()) => {
+                    busy.push(deployment);
                     continue;
                 }
             };
-
-            let status = response.status;
-            let response_type = response
-                .header("content-type")
-                .unwrap_or("application/octet-stream")
-                .to_string();
-            if !(200..300).contains(&status) {
-                let message = read_body_message(response.body).await;
-                if is_retryable(status) || is_model_not_found(status) {
-                    last_err = Some(Error::Upstream {
-                        provider: deployment.provider.clone(),
-                        status,
-                        message,
-                    });
-                    continue;
-                }
-                guard.disarm();
-                let record = self.record_ctx(
+            match self
+                .dispatch_media(
+                    deployment,
+                    surface,
+                    body,
+                    content_type,
+                    &request,
                     &ctx,
-                    surface.as_str(),
-                    &request.model,
-                    &deployment,
-                    body.to_vec(),
                     started,
                     created_at,
-                );
-                let mut record = record;
-                record.reports_usage = false;
-                record
-                    .finish(Usage::default(), status, true, Vec::new(), 0)
-                    .await;
-                return Err(Error::Upstream {
-                    provider: deployment.provider.clone(),
-                    status,
-                    message,
-                });
+                    permit,
+                    None,
+                    &mut guard,
+                )
+                .await
+            {
+                DispatchOutcome::Finished(res) => return res,
+                DispatchOutcome::Retry(err) => last_err = Some(err),
             }
+        }
 
-            let bytes = match response.body {
-                ResponseBody::Full(b) => b,
-                ResponseBody::Stream(_) => read_body_message(response.body).await.into_bytes(),
-            };
-            guard.disarm();
-            let mut record = self.record_ctx(
-                &ctx,
-                surface.as_str(),
-                &request.model,
-                &deployment,
-                body.to_vec(),
-                started,
-                created_at,
-            );
-            record.reports_usage = false;
-            // Audio is not worth keeping in the request log; JSON answers are.
-            let logged = if response_type.starts_with("application/json") {
-                bytes.clone()
-            } else {
-                Vec::new()
-            };
-            record
-                .finish(Usage::default(), status, false, logged, bytes.len() as i64)
-                .await;
-            return Ok(GatewayResponse::Full {
-                status,
-                headers: vec![("content-type".to_string(), response_type)],
-                body: bytes,
-            });
+        while !busy.is_empty() {
+            let wait_start = std::time::Instant::now();
+            let (idx, permit) = self.concurrency.acquire_any(busy.iter()).await;
+            let deployment = busy.remove(idx);
+            let queued_ms = Some(wait_start.elapsed().as_millis() as i64);
+            match self
+                .dispatch_media(
+                    deployment,
+                    surface,
+                    body,
+                    content_type,
+                    &request,
+                    &ctx,
+                    started,
+                    created_at,
+                    permit,
+                    queued_ms,
+                    &mut guard,
+                )
+                .await
+            {
+                DispatchOutcome::Finished(res) => return res,
+                DispatchOutcome::Retry(err) => last_err = Some(err),
+            }
         }
 
         let e = if saw_other_kind_only {
@@ -167,6 +126,123 @@ impl Gateway {
         };
         guard.fail(e.http_status()).await;
         Err(e)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_media(
+        &self,
+        deployment: Deployment,
+        surface: MediaFormat,
+        body: &[u8],
+        content_type: &str,
+        request: &MediaRequest,
+        ctx: &RequestCtx,
+        started: std::time::Instant,
+        created_at: Timestamp,
+        permit: Option<OwnedSemaphorePermit>,
+        queued_ms: Option<i64>,
+        guard: &mut TurnGuard,
+    ) -> DispatchOutcome {
+        let upstream_body = match request.upstream_body(body, &deployment.upstream_model) {
+            Ok(b) => b,
+            Err(e) => {
+                drop(permit);
+                let e = wire_err(e);
+                guard.fail(e.http_status()).await;
+                return DispatchOutcome::Finished(Err(e));
+            }
+        };
+        let mut headers = vec![("content-type".to_string(), content_type.to_string())];
+        headers.extend(media_auth_headers(
+            deployment.api_key.as_deref().unwrap_or_default(),
+        ));
+        yb_providers::append_headers(
+            &mut headers,
+            self.extra_headers(&deployment.extra, &deployment.model_name),
+        );
+        let upstream = UpstreamRequest {
+            url: build_media_url(surface, deployment.api_base.as_deref()),
+            method: Default::default(),
+            headers,
+            body: upstream_body,
+            stream: false,
+        };
+        let response = match self.client.send(upstream).await {
+            Ok(r) => r,
+            Err(e) => {
+                drop(permit);
+                return DispatchOutcome::Retry(e);
+            }
+        };
+
+        let status = response.status;
+        let response_type = response
+            .header("content-type")
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        if !(200..300).contains(&status) {
+            let message = read_body_message(response.body).await;
+            drop(permit);
+            if is_retryable(status) || is_model_not_found(status) {
+                return DispatchOutcome::Retry(Error::Upstream {
+                    provider: deployment.provider.clone(),
+                    status,
+                    message,
+                });
+            }
+            guard.disarm();
+            let mut record = self.record_ctx(
+                ctx,
+                surface.as_str(),
+                &request.model,
+                &deployment,
+                body.to_vec(),
+                started,
+                created_at,
+            );
+            record.reports_usage = false;
+            record.waited_ms = combine_wait_ms(queued_ms, waited_ms(&response.headers));
+            record
+                .finish(Usage::default(), status, true, Vec::new(), 0)
+                .await;
+            return DispatchOutcome::Finished(Err(Error::Upstream {
+                provider: deployment.provider.clone(),
+                status,
+                message,
+            }));
+        }
+
+        let bytes = match response.body {
+            ResponseBody::Full(b) => b,
+            ResponseBody::Stream(_) => read_body_message(response.body).await.into_bytes(),
+        };
+        drop(permit);
+        guard.disarm();
+        let mut record = self.record_ctx(
+            ctx,
+            surface.as_str(),
+            &request.model,
+            &deployment,
+            body.to_vec(),
+            started,
+            created_at,
+        );
+        record.reports_usage = false;
+        record.waited_ms = combine_wait_ms(queued_ms, waited_ms(&response.headers));
+        // Audio is not worth keeping in the request log; JSON answers are.
+        let logged = if response_type.starts_with("application/json") {
+            bytes.clone()
+        } else {
+            Vec::new()
+        };
+        record
+            .finish(Usage::default(), status, false, logged, bytes.len() as i64)
+            .await;
+        DispatchOutcome::Finished(Ok(GatewayResponse::Full {
+            status,
+            headers: vec![("content-type".to_string(), response_type)],
+            body: bytes,
+        }))
     }
 }
 

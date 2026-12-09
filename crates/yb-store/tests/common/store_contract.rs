@@ -577,6 +577,8 @@ fn new_dep(model_name: &str, provider: &str) -> yb_core::NewDeployment {
         health_check: Default::default(),
         health_path: None,
         pricing: Some(yb_core::catalog::ModelPrice::new(2.5, 10.0)),
+        capabilities: Default::default(),
+        max_concurrency: None,
     }
 }
 
@@ -1006,6 +1008,8 @@ async fn embed_format_deployment_roundtrips() {
         pricing: None,
         health_check: Default::default(),
         health_path: None,
+        capabilities: Default::default(),
+        max_concurrency: None,
     };
     store.create_deployment(&dep).await.unwrap();
     let all = store.list_deployments().await.unwrap();
@@ -1188,4 +1192,90 @@ async fn the_log_level_is_unset_until_one_is_kept() {
         store.set_log_level(level).await.unwrap();
         assert_eq!(store.log_level().await.unwrap(), Some(level));
     }
+}
+
+/// Deployment capability metadata and `max_concurrency` round-trip through
+/// create, list, idempotent seed merge, and explicit updates.
+#[tokio::test]
+async fn deployment_metadata_roundtrips_seeds_and_updates() {
+    use yb_core::routing::DeploymentCapabilities;
+    let Some((store, _db)) = fresh_store().await else {
+        return;
+    };
+    let mut dep = new_dep("local-model", "local-engine");
+    dep.capabilities = DeploymentCapabilities {
+        context_length: Some(131072),
+        max_completion_tokens: Some(8192),
+        reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
+        vision: Some(true),
+        rest: serde_json::Map::from_iter([("future_flag".into(), serde_json::json!(true))]),
+    };
+    dep.max_concurrency = Some(2);
+
+    assert!(store.seed_deployment(&dep).await.unwrap());
+    let listed = store.list_deployments().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    let rec = &listed[0];
+    assert_eq!(rec.capabilities.context_length, Some(131072));
+    assert_eq!(rec.capabilities.max_completion_tokens, Some(8192));
+    assert_eq!(
+        rec.capabilities.reasoning_efforts,
+        vec!["low", "medium", "high"]
+    );
+    assert_eq!(rec.capabilities.vision, Some(true));
+    assert!(rec.supports_vision());
+    assert_eq!(
+        rec.capabilities.rest.get("future_flag"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(rec.max_concurrency, Some(2));
+
+    // Re-seeding with a partial capability overlay updates only specified
+    // fields without creating a duplicate row or wiping omitted values.
+    let mut partial = new_dep("local-model", "local-engine");
+    partial.capabilities.max_completion_tokens = Some(16384);
+    partial.max_concurrency = None;
+    assert!(!store.seed_deployment(&partial).await.unwrap());
+
+    let after_merge = store.get_deployment(&rec.id).await.unwrap().unwrap();
+    assert_eq!(after_merge.capabilities.context_length, Some(131072));
+    assert_eq!(after_merge.capabilities.max_completion_tokens, Some(16384));
+    assert_eq!(
+        after_merge.capabilities.reasoning_efforts,
+        vec!["low", "medium", "high"]
+    );
+    assert_eq!(after_merge.capabilities.vision, Some(true));
+    assert_eq!(after_merge.max_concurrency, Some(2));
+
+    // Explicit update replaces capabilities and can clear max_concurrency.
+    let replaced = DeploymentCapabilities {
+        context_length: Some(65536),
+        vision: Some(false),
+        ..Default::default()
+    };
+    let updated = store
+        .update_deployment_metadata(&rec.id, &replaced, None)
+        .await
+        .unwrap();
+    assert_eq!(updated.capabilities.context_length, Some(65536));
+    assert_eq!(updated.capabilities.max_completion_tokens, None);
+    assert!(updated.capabilities.reasoning_efforts.is_empty());
+    assert_eq!(updated.capabilities.vision, Some(false));
+    assert!(!updated.supports_vision());
+    assert_eq!(updated.max_concurrency, None);
+
+    // Unknown or deleted deployments return NotFound.
+    assert!(matches!(
+        store
+            .update_deployment_metadata("does-not-exist", &replaced, Some(1))
+            .await,
+        Err(yb_core::Error::NotFound(_))
+    ));
+    store.delete_deployment(&rec.id).await.unwrap();
+    assert!(matches!(
+        store
+            .update_deployment_metadata(&rec.id, &replaced, Some(1))
+            .await,
+        Err(yb_core::Error::NotFound(_))
+    ));
 }

@@ -19,7 +19,8 @@ use yb_core::model::{
 };
 use yb_core::principal::KeyAuth;
 use yb_core::routing::{
-    DeploymentRecord, HealthRecord, ModelRecord, NewDeployment, ProviderRecord,
+    DeploymentCapabilities, DeploymentRecord, HealthRecord, ModelRecord, NewDeployment,
+    ProviderRecord,
 };
 use yb_core::spend::{Budget, BudgetAction, Period, RollupDelta, SpendRow, SubjectType, UsageRow};
 use yb_core::{new_id, now, Error, LimitColumns, Micros, Result, Store, Timestamp};
@@ -58,7 +59,8 @@ fn enc_enum<T: serde::Serialize>(v: &T) -> String {
 const DEPLOYMENT_COLS: &str = "d.id, d.model_id, m.name AS model_name, \
      d.provider_id, p.name AS provider, p.api_base, p.api_key, p.extra, p.shapes, \
      d.upstream_model, d.upstream_format, d.weight, d.pricing, \
-     d.health_check, d.health_path, d.created_at, d.updated_at, d.deleted_at";
+     d.health_check, d.health_path, d.capabilities, d.max_concurrency, \
+     d.created_at, d.updated_at, d.deleted_at";
 
 /// The join every deployment read goes through, paired with [`DEPLOYMENT_COLS`].
 ///
@@ -93,6 +95,21 @@ fn dec_extra(raw: Option<String>) -> yb_core::Extra {
 /// Decode the `shapes` column. Like `extra`, an unreadable value means "none
 /// declared" rather than an error that takes down the model list.
 fn dec_shapes(raw: Option<String>) -> Vec<yb_core::ProviderShape> {
+    raw.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default()
+}
+
+/// Encode a deployment's `capabilities` object as JSON (`{}` when empty).
+fn enc_capabilities(c: &DeploymentCapabilities) -> String {
+    serde_json::to_string(c).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Decode the `capabilities` column. Like `extra`, a NULL/blank/unparseable
+/// value means "no capabilities declared" rather than failing the model list.
+fn dec_capabilities(raw: Option<String>) -> DeploymentCapabilities {
     raw.as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -145,6 +162,7 @@ fn map_deployment(row: &SqliteRow) -> Result<DeploymentRecord> {
     let fmt_s: String = row.get("upstream_format");
     let pricing_s: Option<String> = row.get("pricing");
     let weight: i64 = row.get("weight");
+    let max_concurrency: Option<i64> = row.get("max_concurrency");
     Ok(DeploymentRecord {
         id: row.get("id"),
         model_id: row.get("model_id"),
@@ -167,6 +185,10 @@ fn map_deployment(row: &SqliteRow) -> Result<DeploymentRecord> {
         health_path: row.get("health_path"),
         extra: dec_extra(row.get("extra")),
         shapes: dec_shapes(row.get("shapes")),
+        capabilities: dec_capabilities(row.get("capabilities")),
+        max_concurrency: max_concurrency
+            .filter(|&n| n > 0)
+            .and_then(|n| u32::try_from(n).ok()),
         created_at: parse_ts(&row.get::<String, _>("created_at"))?,
         updated_at: parse_ts(&row.get::<String, _>("updated_at"))?,
         deleted_at: parse_ts_opt(row.get("deleted_at"))?,
@@ -1378,11 +1400,12 @@ impl Store for SqliteStore {
         let model = self.ensure_model(&dep.model_name).await?;
         let provider = self.ensure_provider(&dep.provider_name).await?;
         let id = new_id();
+        let stamp = ts(&now());
         sqlx::query(
             "INSERT INTO deployments (id, model_id, provider_id, upstream_model, \
              upstream_format, weight, pricing, health_check, health_path, \
-             created_at, updated_at, deleted_at) \
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)",
+             capabilities, max_concurrency, created_at, updated_at, deleted_at) \
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
         )
         .bind(&id)
         .bind(&model.id)
@@ -1393,12 +1416,39 @@ impl Store for SqliteStore {
         .bind(enc_pricing(&dep.pricing))
         .bind(dep.health_check.as_str())
         .bind(&dep.health_path)
-        .bind(ts(&now()))
-        .bind(ts(&now()))
+        .bind(enc_capabilities(&dep.capabilities))
+        .bind(dep.max_concurrency.map(i64::from))
+        .bind(&stamp)
+        .bind(&stamp)
         .execute(&self.pool)
         .await
         .map_err(storage_err)?;
         self.get_deployment(&id)
+            .await?
+            .ok_or_else(|| Error::NotFound("deployment".into()))
+    }
+
+    async fn update_deployment_metadata(
+        &self,
+        id: &str,
+        capabilities: &DeploymentCapabilities,
+        max_concurrency: Option<u32>,
+    ) -> Result<DeploymentRecord> {
+        let res = sqlx::query(
+            "UPDATE deployments SET capabilities = ?, max_concurrency = ?, updated_at = ? \
+             WHERE id = ? AND deleted_at IS NULL",
+        )
+        .bind(enc_capabilities(capabilities))
+        .bind(max_concurrency.map(i64::from))
+        .bind(ts(&now()))
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(storage_err)?;
+        if res.rows_affected() == 0 {
+            return Err(Error::NotFound("deployment".into()));
+        }
+        self.get_deployment(id)
             .await?
             .ok_or_else(|| Error::NotFound("deployment".into()))
     }
@@ -1418,9 +1468,10 @@ impl Store for SqliteStore {
         let provider = self.ensure_provider(&dep.provider_name).await?;
         // Mirrors `deployments_identity_uq`. Every column is NOT NULL now that
         // api_base has moved to the provider, so this needs no COALESCE.
-        let exists = sqlx::query(
-            "SELECT 1 FROM deployments WHERE model_id = ? AND provider_id = ? \
-             AND upstream_model = ? AND deleted_at IS NULL",
+        let existing = sqlx::query(
+            "SELECT id, capabilities, max_concurrency FROM deployments \
+             WHERE model_id = ? AND provider_id = ? AND upstream_model = ? \
+             AND deleted_at IS NULL",
         )
         .bind(&model.id)
         .bind(&provider.id)
@@ -1428,7 +1479,22 @@ impl Store for SqliteStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(storage_err)?;
-        if exists.is_some() {
+        if let Some(row) = existing {
+            if !dep.capabilities.is_empty() || dep.max_concurrency.is_some() {
+                let id: String = row.get("id");
+                let current_caps = dec_capabilities(row.get("capabilities"));
+                let current_mc = row
+                    .get::<Option<i64>, _>("max_concurrency")
+                    .filter(|&n| n > 0)
+                    .and_then(|n| u32::try_from(n).ok());
+                let mut merged_caps = current_caps.clone();
+                merged_caps.merge_from(&dep.capabilities);
+                let merged_mc = dep.max_concurrency.or(current_mc);
+                if merged_caps != current_caps || merged_mc != current_mc {
+                    self.update_deployment_metadata(&id, &merged_caps, merged_mc)
+                        .await?;
+                }
+            }
             return Ok(false);
         }
         self.create_deployment(dep).await?;

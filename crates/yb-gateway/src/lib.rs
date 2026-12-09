@@ -23,6 +23,7 @@
 //! The crate also exposes the per-[`yb_core::WireFormat`] dispatch helpers in
 //! [`wire`], used by both pieces and reusable by `yb-server`.
 
+pub(crate) mod concurrency;
 pub mod embed;
 pub mod health;
 pub mod media;

@@ -432,6 +432,38 @@ pub struct DeploymentConfig {
     /// the credential itself comes from `[upstream.cloudflare_access]`.
     #[serde(default)]
     pub extra: crate::routing::Extra,
+    /// Maximum input/context window in tokens, surfaced on `GET /v1/models`.
+    #[serde(default)]
+    pub context_length: Option<u64>,
+    /// Maximum output tokens per turn, surfaced on `GET /v1/models`.
+    #[serde(default)]
+    pub max_completion_tokens: Option<u64>,
+    /// Supported reasoning-effort levels (e.g. `["low", "medium", "high"]`),
+    /// surfaced on `GET /v1/models`.
+    #[serde(default)]
+    pub reasoning_efforts: Vec<String>,
+    /// Per-deployment image-input override. When omitted, inherits the
+    /// provider's `extra.vision`.
+    #[serde(default)]
+    pub vision: Option<bool>,
+    /// Maximum concurrent in-flight upstream requests to this deployment.
+    /// When full, requests spill over to another eligible deployment if free,
+    /// or queue until a slot frees. `None` means unbounded.
+    #[serde(default)]
+    pub max_concurrency: Option<u32>,
+}
+
+impl DeploymentConfig {
+    /// Extract the deployment's capability metadata.
+    pub fn capabilities(&self) -> crate::routing::DeploymentCapabilities {
+        crate::routing::DeploymentCapabilities {
+            context_length: self.context_length,
+            max_completion_tokens: self.max_completion_tokens,
+            reasoning_efforts: self.reasoning_efforts.clone(),
+            vision: self.vision,
+            rest: serde_json::Map::new(),
+        }
+    }
 }
 
 fn default_weight() -> u32 {
@@ -671,5 +703,72 @@ identity_config = "/etc/greater-spire/gateway/identity.toml"
         )
         .unwrap();
         assert!(!cfg.auth.sso.unwrap().is_complete());
+    }
+
+    #[test]
+    fn deployment_capabilities_and_concurrency_parse_and_validate() {
+        let dc: DeploymentConfig = toml::from_str(
+            r#"
+provider = "local"
+upstream_model = "model-a"
+upstream_format = "openai_chat"
+context_length = 131072
+max_completion_tokens = 8192
+reasoning_efforts = [" low ", "medium", "low", "high"]
+vision = false
+max_concurrency = 1
+"#,
+        )
+        .unwrap();
+        assert_eq!(dc.max_concurrency, Some(1));
+        let mut caps = dc.capabilities();
+        assert!(!caps.is_empty());
+        caps.validate_and_normalize().unwrap();
+        assert_eq!(caps.context_length, Some(131072));
+        assert_eq!(caps.max_completion_tokens, Some(8192));
+        assert_eq!(caps.reasoning_efforts, vec!["low", "medium", "high"]);
+        assert_eq!(caps.vision, Some(false));
+        assert_eq!(
+            crate::routing::validate_max_concurrency(dc.max_concurrency).unwrap(),
+            Some(1)
+        );
+
+        // Zero ceilings and empty effort entries are rejected.
+        let mut bad_ctx = caps.clone();
+        bad_ctx.context_length = Some(0);
+        assert!(bad_ctx.validate_and_normalize().is_err());
+
+        let mut bad_out = caps.clone();
+        bad_out.max_completion_tokens = Some(0);
+        assert!(bad_out.validate_and_normalize().is_err());
+
+        let mut bad_effort = caps.clone();
+        bad_effort.reasoning_efforts = vec!["low".into(), "   ".into()];
+        assert!(bad_effort.validate_and_normalize().is_err());
+
+        assert!(crate::routing::validate_max_concurrency(Some(0)).is_err());
+        assert!(crate::routing::validate_max_concurrency(Some(u32::MAX)).is_err());
+        assert_eq!(
+            crate::routing::validate_max_concurrency(None).unwrap(),
+            None
+        );
+
+        // Merging overlays only specified fields and preserves omitted ones.
+        let mut base = caps;
+        base.rest
+            .insert("future_cap".into(), serde_json::json!("keep"));
+        let overlay = crate::routing::DeploymentCapabilities {
+            max_completion_tokens: Some(16384),
+            ..Default::default()
+        };
+        base.merge_from(&overlay);
+        assert_eq!(base.context_length, Some(131072));
+        assert_eq!(base.max_completion_tokens, Some(16384));
+        assert_eq!(base.reasoning_efforts, vec!["low", "medium", "high"]);
+        assert_eq!(base.vision, Some(false));
+        assert_eq!(
+            base.rest.get("future_cap"),
+            Some(&serde_json::json!("keep"))
+        );
     }
 }

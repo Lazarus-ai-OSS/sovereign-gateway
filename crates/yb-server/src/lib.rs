@@ -271,6 +271,19 @@ struct ListedModel {
     /// `video_generation`, `audio_speech` or `audio_transcription`.
     mode: &'static str,
     vision: bool,
+    /// Distinct provider names serving this model that the caller can reach,
+    /// in stable order.
+    providers: Vec<String>,
+    /// Conservative (minimum) context window across reachable deployments that
+    /// declare one.
+    context_length: Option<u64>,
+    /// Conservative (minimum) max completion tokens across reachable
+    /// deployments that declare one.
+    max_completion_tokens: Option<u64>,
+    /// Reasoning-effort levels supported across reachable deployments that
+    /// declare them (intersection, preserving declared order). `None` until at
+    /// least one reachable deployment declares a non-empty list.
+    reasoning_efforts: Option<Vec<String>>,
 }
 
 /// The reachable models, in stable order, as [`model_names`] decides them.
@@ -281,11 +294,47 @@ async fn listed_models(state: &AppState, access: &AccessPolicy) -> Vec<ListedMod
             if !access.permits_model(&d.model_id) || !access.permits_provider(&d.provider_id) {
                 continue;
             }
+            let supports_vision = d.supports_vision();
+            let caps = d.capabilities;
             match models.iter_mut().find(|m| m.name == d.model_name) {
-                Some(listed) => listed.vision |= d.extra.vision,
+                Some(listed) => {
+                    listed.vision |= supports_vision;
+                    if !listed.providers.contains(&d.provider) {
+                        listed.providers.push(d.provider);
+                    }
+                    if let Some(ctx) = caps.context_length {
+                        listed.context_length = Some(
+                            listed
+                                .context_length
+                                .map_or(ctx, |current| current.min(ctx)),
+                        );
+                    }
+                    if let Some(max_out) = caps.max_completion_tokens {
+                        listed.max_completion_tokens = Some(
+                            listed
+                                .max_completion_tokens
+                                .map_or(max_out, |current| current.min(max_out)),
+                        );
+                    }
+                    if !caps.reasoning_efforts.is_empty() {
+                        match &mut listed.reasoning_efforts {
+                            Some(existing) => {
+                                existing.retain(|e| caps.reasoning_efforts.contains(e));
+                            }
+                            None => {
+                                listed.reasoning_efforts = Some(caps.reasoning_efforts);
+                            }
+                        }
+                    }
+                }
                 None => models.push(ListedModel {
                     mode: mode_of(d.upstream_format),
-                    vision: d.extra.vision,
+                    vision: supports_vision,
+                    providers: vec![d.provider],
+                    context_length: caps.context_length,
+                    max_completion_tokens: caps.max_completion_tokens,
+                    reasoning_efforts: (!caps.reasoning_efforts.is_empty())
+                        .then_some(caps.reasoning_efforts),
                     name: d.model_name,
                 }),
             }
@@ -311,8 +360,10 @@ async fn models_openai(State(state): State<AppState>, headers: HeaderMap) -> Res
         Ok(a) => a,
         Err(e) => return error_response(&e),
     };
-    // `mode` and `supports_vision` are additions to OpenAI's shape, which
-    // clients ignore; they let a caller choose a model by what it does.
+    // `mode`, `supports_vision`, `providers`, `context_length`,
+    // `max_completion_tokens`, and `reasoning_efforts` are additive fields on
+    // top of OpenAI's shape, which standard clients ignore; they let callers
+    // pick a model and its knobs without hardcoding a table.
     let data: Vec<_> = listed_models(&state, &access)
         .await
         .into_iter()
@@ -322,10 +373,24 @@ async fn models_openai(State(state): State<AppState>, headers: HeaderMap) -> Res
 }
 
 fn openai_model_json(model: ListedModel) -> serde_json::Value {
-    json!({
-        "id": model.name, "object": "model", "created": 0, "owned_by": "gateway",
-        "mode": model.mode, "supports_vision": model.vision,
-    })
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".into(), json!(model.name));
+    obj.insert("object".into(), json!("model"));
+    obj.insert("created".into(), json!(0));
+    obj.insert("owned_by".into(), json!("gateway"));
+    obj.insert("mode".into(), json!(model.mode));
+    obj.insert("supports_vision".into(), json!(model.vision));
+    obj.insert("providers".into(), json!(model.providers));
+    if let Some(ctx) = model.context_length {
+        obj.insert("context_length".into(), json!(ctx));
+    }
+    if let Some(max_out) = model.max_completion_tokens {
+        obj.insert("max_completion_tokens".into(), json!(max_out));
+    }
+    if let Some(efforts) = model.reasoning_efforts.filter(|v| !v.is_empty()) {
+        obj.insert("reasoning_efforts".into(), json!(efforts));
+    }
+    serde_json::Value::Object(obj)
 }
 
 /// `GET /v1/models/{id}` and `/openai/v1/models/{id}` — single OpenAI-shaped
