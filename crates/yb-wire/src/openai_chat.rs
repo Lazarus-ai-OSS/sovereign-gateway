@@ -85,7 +85,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<ChatRequest> {
 
     if let Some(tools) = opt_arr(&v, "tools") {
         for t in tools {
-            let f = t.get("function").unwrap_or(t);
+            let f = t.get("function").or_else(|| t.get("custom")).unwrap_or(t);
             req.tools.push(Tool {
                 name: req_str(f, "name")?.to_string(),
                 description: opt_str(f, "description").map(str::to_string),
@@ -420,11 +420,11 @@ pub fn parse_response(bytes: &[u8]) -> Result<ChatResponse> {
     }
     if let Some(calls) = opt_arr(message, "tool_calls") {
         for c in calls {
-            let f = c.get("function").unwrap_or(&Value::Null);
+            let f = c.get("function").or_else(|| c.get("custom")).unwrap_or(&Value::Null);
             content.push(ContentBlock::ToolUse {
                 id: opt_str(c, "id").unwrap_or_default().to_string(),
                 name: opt_str(f, "name").unwrap_or_default().to_string(),
-                input: parse_arguments(opt_str(f, "arguments")),
+                input: parse_arguments(opt_str(f, "arguments").or_else(|| opt_str(f, "input"))),
             });
         }
     }
@@ -633,11 +633,11 @@ fn parse_assistant(m: &Value) -> Result<Vec<ContentBlock>> {
     }
     if let Some(calls) = opt_arr(m, "tool_calls") {
         for c in calls {
-            let f = c.get("function").unwrap_or(&Value::Null);
+            let f = c.get("function").or_else(|| c.get("custom")).unwrap_or(&Value::Null);
             blocks.push(ContentBlock::ToolUse {
                 id: opt_str(c, "id").unwrap_or_default().to_string(),
                 name: opt_str(f, "name").unwrap_or_default().to_string(),
-                input: parse_arguments(opt_str(f, "arguments")),
+                input: parse_arguments(opt_str(f, "arguments").or_else(|| opt_str(f, "input"))),
             });
         }
     }
@@ -686,6 +686,7 @@ fn parse_tool_choice(v: &Value) -> Result<ToolChoice> {
         Value::Object(_) => {
             let name = v
                 .get("function")
+                .or_else(|| v.get("custom"))
                 .and_then(|f| opt_str(f, "name"))
                 .or_else(|| opt_str(v, "name"))
                 .unwrap_or_default();
@@ -1415,5 +1416,41 @@ mod tests {
         .unwrap();
         assert!(!part2.contains("\"usage\""));
         assert_eq!(part2, "data: [DONE]\n\n");
+    }
+    #[test]
+    fn custom_tools_and_tool_choice_parse_and_roundtrip() {
+        let body = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "run"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "call_1", "type": "custom", "custom": {"name": "exec_js", "input": "1+1"}}
+                    ]
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "2"}
+            ],
+            "tools": [
+                {"type": "custom", "custom": {"name": "exec_js", "description": "run js"}}
+            ],
+            "tool_choice": {"type": "custom", "custom": {"name": "exec_js"}},
+            "x_vendor_flag": true
+        });
+        let raw = serde_json::to_vec(&body).unwrap();
+        let req = parse_request(&raw).expect("custom tools must parse");
+        assert_eq!(req.tools.len(), 1);
+        assert_eq!(req.tools[0].name, "exec_js");
+        assert_eq!(req.tools[0].description.as_deref(), Some("run js"));
+        assert!(matches!(req.tool_choice, Some(ToolChoice::Tool(ref n)) if n == "exec_js"));
+        let (emitted, _) = emit_request(&req, &EmitOptions::new("upstream-m")).expect("emits");
+        let out: Value = serde_json::from_slice(&emitted).unwrap();
+        assert_eq!(out["model"], "upstream-m");
+        assert_eq!(out["tools"][0]["type"], "custom");
+        assert_eq!(out["tools"][0]["custom"]["name"], "exec_js");
+        assert_eq!(out["tool_choice"]["type"], "custom");
+        assert_eq!(out["tool_choice"]["custom"]["name"], "exec_js");
+        assert_eq!(out["x_vendor_flag"], true);
     }
 }
